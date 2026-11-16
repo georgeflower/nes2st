@@ -1,0 +1,13 @@
+# ROMs and anything derived from them stay out of the repo
+*.nes
+*.NES
+*.fds
+trace*.json
+build/
+out/
+
+# downloaded test binaries
+tests/.cache/
+
+__pycache__/
+*.pyc
