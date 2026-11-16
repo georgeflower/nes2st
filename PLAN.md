@@ -46,19 +46,29 @@ Runs the ROM headless and records:
 Traces from several runs merge. Coverage comes from playing: button scripts,
 random input, and later the play-through bot.
 
-Still to add: importing Mesen/FCEUX code-data logger (CDL) files, so a session
-played by hand in an emulator counts as coverage too.
+## 2. Analyzer (done)
 
-## 2. Analyzer (next)
+- Starts from the reset, NMI and IRQ vectors plus everything in the traces,
+  and follows branches, jumps and calls to find code that did not run.
+- Works out which 16 KB windows hold a fixed bank, from the mapper and from
+  the traces (an MMC1 game running several banks at $C000 is in 32 KB mode).
+- JSRs whose return address is thrown away: reads the words after the JSR as
+  a jump table, stopping at known code, at the first entry's own address, or
+  at a word that is not a ROM address. No valid words means inline data
+  (text, parameters) instead.
+- Functions: every call, interrupt, jump-table and indirect-jump target, with
+  callers and run counts. The hottest ones are where hand-written ST
+  versions pay off.
+- Flag liveness across calls: carry passed into a routine and flags passed
+  back out of one both count. On blargg's test ROM only 14 % of the flag
+  results the code produces are ever read.
+- Reports what cannot be translated safely: RTS/RTI used as jumps, code in RAM
+  (with where it was copied from, and whether it changes), sprite 0 and
+  vblank busy-waits, overlapping instructions, pointers that reach more than
+  one kind of memory, jumps into a switched bank with no known target.
+- Writes a draft hints file for the game config.
 
-- Start from the reset, NMI and IRQ vectors, follow branches statically, add
-  everything from the traces.
-- Mark code and data, function starts, jump tables, which bank each piece
-  belongs to.
-- Report what cannot be translated safely: stack tricks, code that writes to
-  itself, sprite-0 polling loops. The game config decides how each is handled.
-- Flag liveness: for every instruction, which flags are read later. Most
-  never are, so most flags never get computed.
+Still to add: importing Mesen/FCEUX code-data logger (CDL) files as coverage.
 
 ## 3. Translator: 6502 to 68000
 
@@ -163,7 +173,7 @@ something to compare against, and its native drawing and music code can plug
 straight into the "replace" back end.
 
 1. ~~Tracer~~ done.
-2. Analyzer: full code map and a report of what cannot be translated cleanly.
+2. ~~Analyzer~~ done.
 3. Translate the fixed bank, run it on the PC under a 68000 emulator
    (Musashi) and compare RAM after every frame with the tracer's own 6502.
 4. All banks, interpreter fallback, MMC1. Game logic matches frame for frame.

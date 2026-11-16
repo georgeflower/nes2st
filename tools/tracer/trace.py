@@ -45,6 +45,8 @@ class Tracer:
         self.io = defaultdict(lambda: defaultdict(int))  # site -> "r2002"/"w2007" -> count
         self.mem_regions = defaultdict(set)       # site -> regions touched by indexed/indirect access
         self.calls = defaultdict(set)             # JSR site -> target
+        self.ram_code = {}                        # RAM/WRAM site -> instruction bytes (hex), first seen
+        self.ram_code_changed = set()             # RAM/WRAM sites whose bytes changed between runs
         self.illegal = None
         # shadow call stack: entries (sp_after_push, return_pc, site, kind)
         self._shadow = []
@@ -76,6 +78,8 @@ class Tracer:
         self.executed[r][a] += 1
         cpu = self.nes.cpu
         sh = self._shadow
+        if r == "ram" or r == "wram":
+            self._note_ram_code(site, pc, opcode, mode)
 
         if mn == "JSR":
             self.calls[site].add(self.loc(ea))
@@ -108,6 +112,18 @@ class Tracer:
             regs = self.mem_regions[site]
             if len(regs) < 8:
                 regs.add(region_of(ea))
+
+    def _note_ram_code(self, site, pc, opcode, mode):
+        bus = self.nes.bus
+        mem, base = (bus.ram, 0) if pc < 0x2000 else (bus.wram, 0x6000)
+        mask = 0x7FF if pc < 0x2000 else 0x1FFF
+        raw = bytes(mem[(pc - base + i) & mask] for i in range(MODE_LEN[mode]))
+        h = raw.hex().upper()
+        old = self.ram_code.get(site)
+        if old is None:
+            self.ram_code[site] = h
+        elif old != h:
+            self.ram_code_changed.add(site)
 
     def _on_interrupt(self, kind, from_pc, target):
         self.interrupts[kind].add(self.loc(target))
@@ -153,6 +169,8 @@ class Tracer:
             "bank_writes": sets(self.bank_writes),
             "io": {k: dict(sorted(v.items())) for k, v in sorted(self.io.items())},
             "mem_regions": sets(self.mem_regions),
+            "ram_code": dict(sorted(self.ram_code.items())),
+            "ram_code_changed": sorted(self.ram_code_changed),
             "illegal": self.illegal,
         }
 
@@ -186,6 +204,14 @@ def merge(a, b):
         for r, n in v.items():
             t[r] = t.get(r, 0) + n
     out["io"] = {k: dict(sorted(v.items())) for k, v in sorted(io.items())}
+    rc = dict(a.get("ram_code", {}))
+    changed = set(a.get("ram_code_changed", [])) | set(b.get("ram_code_changed", []))
+    for k, v in b.get("ram_code", {}).items():
+        if k in rc and rc[k] != v:
+            changed.add(k)
+        rc.setdefault(k, v)
+    out["ram_code"] = dict(sorted(rc.items()))
+    out["ram_code_changed"] = sorted(changed)
     out["illegal"] = a["illegal"] or b["illegal"]
     return out
 

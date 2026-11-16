@@ -29,13 +29,23 @@ def build_rom():
     op("LDA", "imm", 1)
     L("jsr_table"); op("JSR", "abs", "tablejump")
     a.word("jt0", "jt1")
-    L("jt0"); op("JMP", "abs", "jt0")                        # never taken
+    L("jt0"); op("JSR", "abs", 0x8123); op("JMP", "abs", "jt0")  # never taken
     L("jt1")
     # RTS trick
     op("LDA", "imm", ">rts_target-1"); op("PHA")
     op("LDA", "imm", "<rts_target-1"); op("PHA")
     L("rts_trick"); op("RTS")
     L("rts_target")
+    # carry passed into a subroutine, Z passed back out of one
+    L("sec_in"); op("SEC"); op("JSR", "abs", "addsub")
+    op("JSR", "abs", "cmpsub"); op("BEQ", "rel", "after_cmp")
+    L("after_cmp")
+    # BIT used to skip a 2-byte instruction
+    op("LDA", "imm", 0); op("BEQ", "rel", "ovl_b")
+    op("LDA", "imm", 7); a.byte(0x2C)
+    L("ovl_c"); op("LDA", "imm", 9); op("JMP", "abs", "ovl_done")
+    L("ovl_b"); op("JMP", "abs", "ovl_c")
+    L("ovl_done")
     # copy code to RAM and run it
     op("LDX", "imm", 0)
     L("copy"); op("LDA", "absx", "ramcode"); op("STA", "absx", 0x0300)
@@ -53,12 +63,15 @@ def build_rom():
     op("LDA", "imm", 2); op("STA", "abs", 0x4014)
     op("LDA", "imm", 0x18); op("STA", "abs", 0x2001)
     op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    L("vbw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vbw")
     L("main")
     L("s0clear"); op("BIT", "abs", 0x2002); op("BVS", "rel", "s0clear")
     L("s0set"); op("BIT", "abs", 0x2002); op("BVC", "rel", "s0set")
     op("INC", "zp", 0x12)
     op("JMP", "abs", "main")
 
+    L("addsub"); op("LDA", "imm", 1); op("ADC", "imm", 1); op("STA", "zp", 0x16); op("RTS")
+    L("cmpsub"); L("cmp_lda"); op("LDA", "zp", 0x16); L("cmp_cmp"); op("CMP", "imm", 3); op("RTS")
     L("readptr"); op("LDA", "indy", 0x20); op("RTS")
 
     L("mmc1_prg")

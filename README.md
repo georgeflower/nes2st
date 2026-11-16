@@ -16,9 +16,15 @@ See [PLAN.md](PLAN.md) for the full design and what is left.
 
 ## Status
 
-Step 1 of 6 is done: the **tracer**. It runs a NES ROM headless and records
-which code really runs, where indirect jumps and jump tables go, bank
-switches, stack tricks, I/O accesses and more. Nothing is translated yet.
+Steps 1 and 2 are done:
+
+- the **tracer** runs a NES ROM headless and records which code really runs,
+  where indirect jumps and jump tables go, bank switches, stack tricks, I/O
+  accesses and more;
+- the **analyzer** turns the ROM plus traces into a code map and a report of
+  everything the translator will need help with.
+
+Nothing is translated yet.
 
 ## Tracer
 
@@ -47,15 +53,38 @@ minutes to trace.
 Locations in the trace are written `b<bank>:<address>` for PRG ROM (16 KB bank
 number), `ram:<address>` and `wram:<address>`.
 
+## Analyzer
+
+```
+python -m tools.analyzer GAME.nes trace.json [more traces...] --out-dir out
+```
+
+Writes three files to `out/`:
+
+- `codemap.json`: every known instruction (ran or found by following
+  branches), which flags each one must keep for later code, functions with
+  callers and run counts, jump tables, bank layout;
+- `report.md`: the readable summary. Bank coverage, how many flag results
+  are ever read, the hottest functions (where to hand-write ST versions), and
+  a list of everything the translator needs help with: RTS/RTI used as jumps,
+  JSRs followed by inline tables or text, indirect jumps, code in RAM (and
+  where in ROM it was copied from), sprite 0 and vblank busy-waits,
+  overlapping instructions, jumps into a switched bank with no known target;
+- `hints.toml`: a draft of the hints section of the game config, to check and
+  copy over.
+
 ## Tests
 
 ```
 python -m unittest discover -s tests -t .
 ```
 
-`test_tracer` builds a small MMC1 test ROM in Python and checks that every
-pattern is picked up. `test_cpu_dormann` runs Klaus Dormann's 6502 functional
-test; download the binary first (the command is at the top of the test file).
+`test_tracer` and `test_analyzer` build a small MMC1 test ROM in Python and
+check that every pattern is picked up. Two more tests run freely available
+test programs if they have been downloaded (commands at the top of each file):
+`test_cpu_dormann` (Klaus Dormann's 6502 functional test) and `test_blargg`
+(blargg's `official_only.nes`, a real 256 KB MMC1 program that the tracer
+runs to "All 16 tests passed", then analyzes).
 
 ## ROMs
 
