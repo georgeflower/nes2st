@@ -11,3 +11,4 @@ tests/.cache/
 
 __pycache__/
 *.pyc
+z1.json
