@@ -68,6 +68,11 @@ def build_rom():
     op("LDA", "imm", 0x18); op("STA", "abs", 0x2001)
     op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
     op("JSR", "abs", "do_tab2")
+    # a table handler switches to bank 1 and jumps into banked code; that
+    # code's RTS returns here, past the routine that owns the table
+    op("LDA", "imm", 2); op("JSR", "abs", "mmc1_prg")
+    op("JSR", "abs", "do_tab3")
+    L("after_t3"); op("JSR", "abs", 0x82F0)
     # helper3 switches to bank 1 and jumps into banked code; that code's RTS
     # comes back here with bank 1 mapped
     op("JSR", "abs", "helper3")
@@ -89,6 +94,11 @@ def build_rom():
     a.word("t2a", "t2b", 0x8000, 0x8123)
     L("t2a"); op("RTS")
     L("t2b"); op("RTS")
+    L("do_tab3"); op("LDA", "imm", 0); op("JSR", "abs", "tablejump")
+    a.word("t3a", "t3b")
+    L("t3a"); op("LDA", "imm", 1); op("JSR", "abs", "mmc1_prg")
+    L("t3_jmp"); op("JMP", "abs", 0x82F0)
+    L("t3b"); op("RTS")
     L("helper3"); op("LDA", "imm", 1); op("JSR", "abs", "mmc1_prg")
     L("h3_jmp"); op("JMP", "abs", 0x82F0)
     L("readptr"); op("LDA", "indy", 0x20); op("RTS")
@@ -175,7 +185,8 @@ class TracerTest(unittest.TestCase):
 
     def test_jump_table(self):
         lb = self.labels
-        self.assertEqual(self.data["indirect_jumps"][L(lb, "table_jmp")], ["b2:8000", L(lb, "jt1")])
+        self.assertEqual(self.data["indirect_jumps"][L(lb, "table_jmp")],
+                         ["b2:8000", L(lb, "jt1"), L(lb, "t3a")])
         self.assertIn(L(lb, "jsr_table"), self.data["dropped_returns"])
 
     def test_rts_trick(self):

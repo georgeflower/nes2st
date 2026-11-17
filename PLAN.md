@@ -81,7 +81,11 @@ random input, and later the play-through bot.
   maps n; routines that switch banks pass on what was mapped at their RTS;
   NMI/IRQ start with any bank; a jump from fixed-bank code into banked code
   counts as the routine's exit, since that code's RTS returns to the
-  routine's caller with its own bank still mapped). Idle loops are left out
+  routine's caller with its own bank still mapped; a handler reached
+  through a jump table exits on behalf of the routine that owns the table).
+- The `LDA #n / JSR <switch>` rule reads back only past calls into banked
+  code; a call to another fixed-bank routine stops it, since that routine
+  may switch banks itself. Idle loops are left out
   of the check, as they see whatever bank the NMI left. It is first worked out without the trace
   data and checked against it, and only trusted if nothing disagrees. Calls
   and table entries that always run under one bank get that bank; ones that

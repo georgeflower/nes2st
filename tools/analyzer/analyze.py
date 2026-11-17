@@ -557,8 +557,9 @@ class Analysis:
 
     def _infer_bank(self, ins):
         """Bank number from 'LDA #n / JSR switch' before this instruction,
-        looking back over straight-line code (other JSRs are assumed to leave
-        the bank alone; the traces check that assumption)."""
+        looking back over straight-line code. Calls into banked code are
+        assumed to leave the bank alone (the traces check that); a call to
+        another fixed-bank routine stops the search."""
         loc = ins.loc
         for _ in range(16):
             prev = self._prev_instr(loc)
@@ -570,6 +571,10 @@ class Analysis:
                     lda = self._prev_instr(prev.loc)
                     if lda is not None and lda.mn == "LDA" and lda.mode == IMM:
                         return lda.operand % self.banks
+                    return None
+                if not (0x8000 <= prev.operand < 0xC000):
+                    # a fixed-bank routine may switch banks itself; the
+                    # bank-in-effect pass handles what comes after it
                     return None
             elif prev.mn in ("JMP", "RTS", "RTI", "BRK"):
                 return None

@@ -53,6 +53,11 @@ class BankFlow:
                             sw = True
                         elif self.free(t):
                             callees[e].add(t)
+                    # the entries of a table after this JSR finish this
+                    # function's work, so they count as its callees
+                    for t in an.jump_tables.get(l, ()):
+                        if self.free(t):
+                            callees[e].add(t)
                 elif self._writes_mapper(ins):
                     sw = True
             direct_switch[e] = sw
@@ -122,17 +127,31 @@ class BankFlow:
         exit_state = defaultdict(set)
         waiting = defaultdict(set)  # function -> call sites waiting for its exit state
 
-        def add_exit(l, banks):
+        # table entry -> the JSR sites whose tables list it
+        table_owner = defaultdict(set)
+        for site, ents in an.jump_tables.items():
+            for e in ents:
+                table_owner[e].add(site)
+
+        def add_exit(l, banks, seen=None):
             """Code at l leaves the fixed bank for good (RTS, or a jump into
             banked code whose RTS returns to our caller): whoever called the
-            functions holding l gets these banks back."""
+            functions holding l gets these banks back. A function reached
+            through a jump table returns on behalf of the function holding
+            the table, so that one gets them too."""
+            seen = seen if seen is not None else set()
             for f in an.member_of.get(l, ()):
+                if f in seen:
+                    continue
+                seen.add(f)
                 if self.free(f) and not transparent.get(f, True):
                     before = len(exit_state[f])
                     exit_state[f] |= banks
                     if len(exit_state[f]) != before:
                         for w in waiting[f]:
                             add(w, exit_state[f])
+                for site in table_owner.get(f, ()):
+                    add_exit(site, banks, seen)
 
         def banked(t):
             return t[0].startswith("b") and not self.free(t)
