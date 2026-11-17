@@ -19,6 +19,8 @@ SECTIONS = [
      "TSX/TXS. Usually harmless (reset code, saving the stack), but anything that walks the stack "
      "needs the 6502 stack kept for real in that routine."),
     ("ram_code", "Code that runs from RAM", ""),
+    ("idle_loop", "Idle loops", "Loops that only wait. Their run counts are left out of the hottest "
+     "functions above."),
     ("pointer_regions", "Indexed/indirect reads that reach more than one kind of memory",
      "These go through the general mem_read routine instead of a direct read."),
     ("sprite0_poll", "Sprite 0 hit busy-waits", ""),
@@ -28,6 +30,9 @@ SECTIONS = [
      "Usually a branch that never goes that way in practice, falling into data. Check if any "
      "point at real code."),
     ("banking", "Banking", ""),
+    ("inferred_bank", "Calls into a switched bank worked out from the code",
+     "Each of these follows an 'LDA #bank / JSR <bank-switch routine>'. The same rule was checked "
+     "against every such call in the traces first."),
     ("static_only", "Untraced code", ""),
 ]
 
@@ -54,16 +59,25 @@ def report_md(an, rom_name, trace_frames):
               f"Of {total} flag results the code produces, {needed} ({pct:.0f} %) are ever read. "
               f"The rest never need computing.", ""]
 
-    hot = sorted(j["functions"].items(), key=lambda kv: -kv[1]["count"])[:20]
+    hot = sorted(j["functions"].items(), key=lambda kv: -kv[1]["busy_count"])[:20]
     lines += ["## Hottest functions", "",
-              "Where the CPU time goes in the traces. Good candidates for hand-written ST versions.", "",
+              "Where the CPU time goes in the traces, not counting busy-wait loops. Good candidates "
+              "for hand-written ST versions. A function's count includes code it jumps to (but not "
+              "code it calls).", "",
               "| function | instructions run | size (bytes) | entered by |", "|---|---:|---:|---|"]
     for f, info in hot:
-        if info["count"] == 0:
+        if info["busy_count"] == 0:
             break
-        lines.append(f"| `{label(parse_loc(f))}` | {info['count']} | {info['bytes']} | "
+        lines.append(f"| `{label(parse_loc(f))}` | {info['busy_count']} | {info['bytes']} | "
                      f"{', '.join(info['entered_by'])} |")
     lines.append("")
+    bi = j["bank_inference"]
+    if bi["routines"]:
+        lines += ["## Bank switching", "",
+                  f"Bank-switch routine(s): {', '.join('`' + label(parse_loc(r)) + '`' for r in bi['routines'])}. "
+                  f"Working out the bank from 'LDA #n / JSR' was checked against {bi['checked_ok']} "
+                  f"calls in the traces ({bi['disagreed']} disagreed) and used for {bi['used']} "
+                  f"calls/jumps that did not run.", ""]
 
     lines += ["## Things the translator needs help with", ""]
     any_problem = False
@@ -109,6 +123,8 @@ def hints_toml(an):
         "busy-waits on sprite 0: replace with a timer split")
     arr("vblank_wait", [label(l) for l in sorted(an.vblank_waits)],
         "busy-waits on vblank: hook to the ST VBL")
+    arr("idle_loop", [label(l) for l in sorted(an.idle_loops)],
+        "loops that only wait for the NMI")
     unresolved = sorted({label(l) for l, _, _ in an.unresolved})
     arr("unresolved", unresolved, "jumps into a switched bank: give the bank, e.g. \"b7_C123=b2\"")
     return "\n".join(out) + "\n"

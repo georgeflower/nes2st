@@ -10,6 +10,7 @@ from tools.tracer.cpu6502 import (TABLE, MODE_LEN, MODE_NAME, IMP, ACC, IMM,
                                   ZP, ZPX, ZPY, ABS, ABSX, ABSY, IND, INDX,
                                   INDY, REL)
 from tools.tracer.nes import NES
+from tools.progress import Log
 
 # flag bits for liveness
 FN, FZ, FC, FV = 1, 2, 4, 8
@@ -94,7 +95,8 @@ class Instr:
 
 
 class Analysis:
-    def __init__(self, rom_bytes, trace, region="pal"):
+    def __init__(self, rom_bytes, trace, region="pal", log=None):
+        self.log = log or Log(quiet=True)
         self.nes = NES(rom_bytes, region=region)
         self.cart = self.nes.cart
         if trace and trace["rom"]["sha1"] != self.cart.sha1:
@@ -108,7 +110,15 @@ class Analysis:
         self.functions = {}        # entry loc -> set of instr locs
         self.func_kind = {}        # entry loc -> set of reasons
         self.live_out = {}
+        self.switch_routines = set()
+        self.bank_inference_ok = False
+        self.inferred = []         # (site, target loc) resolved from LDA #n / JSR switch
+        self.bank_check = (0, 0, [])  # agree, disagree, examples
+        self.idle_loops = []
         self._window_banks()
+        fw = ", ".join(f"${k:04X} = {('b%d' % v) if v is not None else 'switched'}"
+                       for k, v in self.fixed.items())
+        self.log.info(f"Bank windows: {fw}")
 
     # -- banking -----------------------------------------------------------
     def _window_banks(self):
@@ -203,12 +213,15 @@ class Analysis:
         for kind, locs in tr.get("interrupts", {}).items():
             for s in locs:
                 seeds.append((parse_loc(s), kind))
+        n_sites = sum(len(a) for a in tr.get("executed", {}).values())
+        self.log.info(f"Decoding {n_sites} instructions that ran in the traces")
         for region, addrs in tr.get("executed", {}).items():
             for a, n in addrs.items():
                 loc = (region, int(a, 16))
                 ins = self.decode(loc)
                 if ins:
                     ins.traced += n
+        self._find_switch_routines()
         for key, why in (("calls", "jsr"), ("indirect_jumps", "jmp_ind"),
                          ("rts_jumps", "rts_trick"), ("rti_jumps", "rti_trick")):
             for site, targets in tr.get(key, {}).items():
@@ -223,11 +236,17 @@ class Analysis:
         self.dropped = dropped
         work = [loc for loc, _ in seeds] + [l for l in self.instrs]
         seen = set()
+        self.log.info("Following branches, jumps and calls to find code that did not run")
+        steps = 0
         while work:
             loc = work.pop()
             if loc in seen:
                 continue
             seen.add(loc)
+            steps += 1
+            if steps % 500 == 0:
+                self.log.status(f"exploring: {len(self.instrs)} instructions found, "
+                                f"{len(work)} paths queued")
             ins = self.decode(loc)
             if ins is None:
                 if loc[0].startswith("b"):
@@ -240,7 +259,12 @@ class Analysis:
                 if nxt not in seen:
                     work.append(nxt)
 
+        self.log.end_status()
+        n_static = sum(1 for i in self.instrs.values() if not i.traced)
+        self.log.info(f"Found {len(self.instrs)} instructions ({n_static} never ran)")
+
         # jump tables placed after JSRs whose return address is dropped
+        self.log.info(f"Reading inline data after {len(dropped)} JSRs that never return")
         for site in sorted(dropped):
             ins = self.instrs.get(site)
             if not ins or ins.mn != "JSR":
@@ -266,6 +290,15 @@ class Analysis:
             for nxt in self.successors(ins, record=True):
                 if nxt not in seen:
                     work.append(nxt)
+        n_entries = sum(len(e) for e in self.jump_tables.values())
+        self.log.info(f"{len(self.jump_tables)} jump tables with {n_entries} entries; "
+                      f"{len(self.instrs)} instructions in total")
+        if self.inferred:
+            self.log.info(f"Worked out the bank for {len(self.inferred)} calls/jumps "
+                          f"from the bank-switch call before them")
+        if self.unresolved:
+            self.log.info(f"{len(self.unresolved)} calls/jumps into a switched bank "
+                          f"are still unknown")
 
     def _scan_table(self, site, jsr):
         """Words after a table-dispatch JSR. Stops at known code, at the
@@ -329,11 +362,141 @@ class Analysis:
         elif ins.mn == "JMP":
             traced = []
         out = set(traced)
+        if t is None and not traced and self.bank_inference_ok:
+            bank = self._infer_bank(ins)
+            if bank is not None:
+                t = (f"b{bank}", ins.target())
+                if record:
+                    self.inferred.append((ins.loc, t))
         if t is not None:
             out.add(t)
         elif not traced and record:
             self.unresolved.append((ins.loc, ins.target(), f"{ins.mn} into a switched bank"))
         return sorted(out)
+
+    # -- bank-switch inference ---------------------------------------------
+    def _peek(self, loc):
+        """Decode without adding to the code map."""
+        if loc in self.instrs:
+            return self.instrs[loc]
+        if not loc[0].startswith("b") or loc[1] < 0x8000:
+            return None
+        if (loc[1] & 0x3FFF) < 0 or (loc[1] - 0x8000) < 0:
+            return None
+        op = self.rom_byte(loc)
+        if TABLE[op] is None:
+            return None
+        n = MODE_LEN[TABLE[op][1]]
+        if (loc[1] & 0x3FFF) + n > 0x4000:
+            return None
+        return Instr(loc, bytes(self.rom_byte(loc, i) for i in range(n)))
+
+    def _prev_instr(self, loc):
+        """The instruction just before loc, if one ends exactly there."""
+        for k in (3, 2, 1):
+            cand = (loc[0], loc[1] - k)
+            if cand in self.instrs and self.instrs[cand].length == k:
+                return self.instrs[cand]
+        for k in (3, 2, 1):
+            cand = (loc[0], loc[1] - k)
+            if (cand[1] & 0x3FFF) > (loc[1] & 0x3FFF):
+                continue  # crossed the start of the bank
+            i = self._peek(cand)
+            if i is not None and i.length == k:
+                return i
+        return None
+
+    def _find_switch_routines(self):
+        """Routines that write the PRG bank register (from the traces)."""
+        m = self.cart.mapper
+        writers = set()
+        for s, vals in self.trace.get("bank_writes", {}).items():
+            regs = {v.split("=")[0] for v in vals}
+            if m == 1 and not any(int(r, 16) >= 0xE000 for r in regs):
+                continue  # MMC1: only $E000-$FFFF selects PRG banks
+            if m in (0, 3):
+                continue  # no PRG switching
+            writers.add(parse_loc(s))
+        if not writers:
+            self.bank_inference_ok = False
+            return
+        for site, targets in self.trace.get("calls", {}).items():
+            for t in targets:
+                t = parse_loc(t)
+                if t in self.switch_routines:
+                    continue
+                # walk the routine's straight-line code up to its RTS
+                loc = t
+                for _ in range(64):
+                    ins = self.instrs.get(loc) or self._peek(loc)
+                    if ins is None:
+                        break
+                    if loc in writers:
+                        self.switch_routines.add(t)
+                        break
+                    if ins.mn in ("RTS", "RTI", "JMP", "BRK"):
+                        break
+                    loc = (loc[0], loc[1] + ins.length)
+        if self.switch_routines:
+            names = ", ".join(fmt_loc(r) for r in sorted(self.switch_routines))
+            self.log.info(f"Bank-switch routine(s): {names}")
+        self.bank_inference_ok = bool(self.switch_routines)
+        self._check_bank_inference()
+
+    def _infer_bank(self, ins):
+        """Bank number from 'LDA #n / JSR switch' before this instruction,
+        looking back over straight-line code (other JSRs are assumed to leave
+        the bank alone; the traces check that assumption)."""
+        loc = ins.loc
+        for _ in range(16):
+            prev = self._prev_instr(loc)
+            if prev is None:
+                return None
+            if prev.mn == "JSR":
+                t = self.resolve(prev.loc, prev.operand)
+                if t in self.switch_routines:
+                    lda = self._prev_instr(prev.loc)
+                    if lda is not None and lda.mn == "LDA" and lda.mode == IMM:
+                        return lda.operand % self.banks
+                    return None
+            elif prev.mn in ("JMP", "RTS", "RTI", "BRK"):
+                return None
+            elif prev.mn.startswith("ST") and prev.mode == ABS and prev.operand >= 0x8000:
+                return None  # writes the mapper directly
+            loc = prev.loc
+        return None
+
+    def _check_bank_inference(self):
+        """Try the inference on calls the traces saw and compare."""
+        agree = disagree = 0
+        bad = []
+        for site, targets in self.trace.get("calls", {}).items():
+            site = parse_loc(site)
+            ins = self.instrs.get(site)
+            if ins is None or len(targets) != 1 or not site[0].startswith("b"):
+                continue
+            win = 0xC000 if ins.operand >= 0xC000 else 0x8000
+            if ins.operand < 0x8000 or self.fixed[win] is not None:
+                continue
+            if (site[1] >= 0xC000) == (win == 0xC000):
+                continue  # same window as the caller
+            bank = self._infer_bank(ins)
+            if bank is None:
+                continue
+            if f"b{bank}" == targets[0].split(":")[0]:
+                agree += 1
+            else:
+                disagree += 1
+                bad.append(f"{fmt_loc(site)}: worked out b{bank}, trace says {targets[0]}")
+        self.bank_check = (agree, disagree, bad)
+        if disagree:
+            self.bank_inference_ok = False
+            self.problems["banking"].append(
+                f"Bank inference turned off: it disagreed with the traces {disagree} time(s), "
+                f"e.g. {bad[0]}")
+            self.log.info(f"Bank inference disagrees with the traces ({disagree}x); not used")
+        else:
+            self.log.info(f"Bank inference checked against {agree} traced calls: all agree")
 
     # -- functions ----------------------------------------------------------
     def build_functions(self):
@@ -349,7 +512,10 @@ class Analysis:
             if ins.mn == "JSR":
                 for t in self._call_targets(ins):
                     self.callers[t].add(site)
-        for e in entries:
+        self.log.info(f"Building {len(entries)} functions")
+        prog = self.log.progress(len(entries), "functions")
+        for n, e in enumerate(entries):
+            prog.update(n)
             body, work = set(), [e]
             while work:
                 l = work.pop()
@@ -363,18 +529,14 @@ class Analysis:
                     work.append(s)
             self.functions[e] = body
             self.func_kind[e] = self.entries[e]
+        prog.done()
         self.member_of = defaultdict(set)
         for e, body in self.functions.items():
             for l in body:
                 self.member_of[l].add(e)
 
     def _call_targets(self, ins):
-        traced = self._site_targets("calls", ins.loc)
-        t = self.resolve(ins.loc, ins.operand)
-        out = set(traced)
-        if t is not None:
-            out.add(t)
-        return out
+        return set(self._targets(ins, record=False))
 
     # -- flag liveness -----------------------------------------------------
     def liveness(self):
@@ -383,14 +545,21 @@ class Analysis:
         ret_live = {e: 0 for e in self.functions}
         changed = True
         rounds = 0
+        self.log.info(f"Working out which flags are needed ({len(self.instrs)} instructions)")
+        order = sorted(self.instrs, reverse=True)
         while changed:
             changed = False
             rounds += 1
+            n_changed = 0
             # what each function's RTS must preserve: what is live after each call
             for e in self.functions:
                 callers = self.callers.get(e, ())
                 if not callers:
-                    ret_live[e] = ALL
+                    # reset never returns and interrupts end with RTI, which
+                    # restores the flags; anything else entered by unknown
+                    # means could return anywhere
+                    kinds = self.func_kind.get(e, set())
+                    ret_live[e] = 0 if kinds & {"reset", "nmi", "irq"} else ALL
                     continue
                 m = 0
                 for c in callers:
@@ -408,7 +577,7 @@ class Analysis:
                     else:
                         m |= ALL
                 ret_live[e] = m
-            for l in sorted(self.instrs, reverse=True):
+            for l in order:
                 ins = self.instrs[l]
                 mn = ins.mn
                 if mn == "RTS":
@@ -452,8 +621,13 @@ class Analysis:
                     live_out[l] = out
                     live_in[l] = new_in
                     changed = True
+                    n_changed += 1
+            self.log.status(f"flags: pass {rounds}, {n_changed} instructions changed")
             if rounds > 200:
+                self.log.info("Flag analysis did not settle after 200 passes; stopping")
                 break
+        self.log.end_status()
+        self.log.info(f"Flag analysis settled after {rounds} passes")
         self.live_out = live_out
         self.live_in = live_in
         self.liveness_rounds = rounds
@@ -480,6 +654,9 @@ class Analysis:
             P["indirect_jump"].append(f"{s}: JMP () to {len(t)} known target(s)")
         for loc, addr, why in self.unresolved:
             P["unresolved"].append(f"{fmt_loc(loc)}: {why} (${addr:04X}); needs trace coverage or a hint")
+        for loc, t in self.inferred:
+            ins = self.instrs[loc]
+            P["inferred_bank"].append(f"{fmt_loc(loc)}: {ins.text()} goes to {fmt_loc(t)}")
         for s, regs in tr.get("mem_regions", {}).items():
             regs = set(regs)
             if len(regs) > 1 or regs & {"ppu", "apu", "exp"}:
@@ -489,7 +666,12 @@ class Analysis:
             first, raw = run
             src = self._find_in_rom(raw)
             msg = f"{fmt_loc(first)}: {len(raw)} bytes of code run from RAM"
-            msg += f", copied from {src}" if src else ", source not found in ROM"
+            if src:
+                msg += f", copied from {src}"
+            elif len(raw) < 4:
+                msg += " (too short to find where it came from)"
+            else:
+                msg += ", source not found in ROM"
             if any(fmt_loc((first[0], first[1] + i)) in changed for i in range(len(raw))):
                 msg += "; CHANGES while the game runs (self-modifying)"
             P["ram_code"].append(msg)
@@ -543,29 +725,78 @@ class Analysis:
                     f"overlapping instructions, often a BIT used to skip bytes")
 
     def _polls(self):
-        self.sprite0_polls, self.vblank_waits = [], []
-        for l, ins in self.instrs.items():
-            if ins.mn not in ("BIT", "LDA") or ins.mode != ABS or ins.operand != 0x2002:
+        """Busy-wait loops: on sprite 0 hit, on vblank, or on a RAM flag
+        that the NMI sets (or a JMP to itself). The instructions in them are
+        kept in self.wait_locs so run counts can leave waiting out."""
+        self.sprite0_polls, self.vblank_waits, self.idle_loops = [], [], []
+        self.wait_locs = set()
+        P = self.problems
+        for l, ins in sorted(self.instrs.items()):
+            # JMP to itself / branch to itself
+            if ins.mn in BRANCHES or (ins.mn == "JMP" and ins.mode == ABS):
+                tgt = self.resolve(l, ins.target()) if l[0].startswith("b") else (l[0], ins.target())
+                if tgt == l and ins.traced:
+                    self.idle_loops.append(l)
+                    self.wait_locs.add(l)
+                    P["idle_loop"].append(
+                        f"{fmt_loc(l)}: {ins.text()} jumps to itself; the game idles here "
+                        f"and does its work in the NMI. On the ST: wait for the VBL.")
+                    continue
+            if ins.mn not in ("BIT", "LDA") or ins.mode not in (ABS, ZP):
                 continue
-            nxt = self.instrs.get((l[0], l[1] + 3))
-            if nxt and nxt.mn in BRANCHES:
-                tgt = self.resolve(nxt.loc, nxt.target())
-                if tgt and tgt[0] == l[0] and l[1] - 8 <= tgt[1] <= l[1]:
-                    if nxt.mn in ("BVC", "BVS"):
-                        self.sprite0_polls.append(l)
-                        self.problems["sprite0_poll"].append(
-                            f"{fmt_loc(l)}: busy-waits on sprite 0 hit; needs a timer split on the ST")
-                    elif nxt.mn in ("BPL", "BMI"):
-                        self.vblank_waits.append(l)
-                        self.problems["vblank_wait"].append(
-                            f"{fmt_loc(l)}: busy-waits on the vblank flag; hook to the ST VBL")
+            # look for a short loop: load, [AND #mask], branch back to the load
+            chain = [ins]
+            nxt = self.instrs.get((l[0], l[1] + ins.length))
+            mask = None
+            if nxt is not None and nxt.mn == "AND" and nxt.mode == IMM:
+                mask = nxt.operand
+                chain.append(nxt)
+                nxt = self.instrs.get((l[0], nxt.loc[1] + nxt.length))
+            if nxt is None or nxt.mn not in BRANCHES:
+                continue
+            chain.append(nxt)
+            tgt = self.resolve(nxt.loc, nxt.target()) if l[0].startswith("b") else (l[0], nxt.target())
+            if tgt != l:
+                continue
+            m = nxt.mn
+            if ins.operand == 0x2002 and ins.mode == ABS:
+                if ins.mn == "BIT" and m in ("BVC", "BVS"):
+                    kind = "sprite0"
+                elif m in ("BPL", "BMI") and mask in (None, 0x80):
+                    kind = "vblank"
+                elif m in ("BEQ", "BNE") and mask == 0x40:
+                    kind = "sprite0"
+                elif m in ("BEQ", "BNE") and mask == 0x80:
+                    kind = "vblank"
+                else:
+                    continue
+                if kind == "sprite0":
+                    self.sprite0_polls.append(l)
+                    P["sprite0_poll"].append(
+                        f"{fmt_loc(l)}: busy-waits on sprite 0 hit (split screen); "
+                        f"needs a timer split on the ST")
+                else:
+                    self.vblank_waits.append(l)
+                    P["vblank_wait"].append(
+                        f"{fmt_loc(l)}: busy-waits on the vblank flag; hook to the ST VBL")
+            elif ins.operand < 0x2000 or 0x6000 <= ins.operand < 0x8000:
+                self.idle_loops.append(l)
+                P["idle_loop"].append(
+                    f"{fmt_loc(l)}: waits for ${ins.operand:04X} to change "
+                    f"(usually a flag the NMI sets)")
+            else:
+                continue
+            self.wait_locs.update(c.loc for c in chain)
 
     # -- summary -----------------------------------------------------------
     def run(self):
         self.explore()
         self.build_functions()
         self.liveness()
+        self.log.info("Checking for things the translator needs help with")
         self.detect()
+        n = sum(len(v) for k, v in self.problems.items() if k not in ("static_only", "inferred_bank"))
+        self.log.info(f"Done: {n} items to look at in the report")
         return self
 
     def flag_stats(self):
@@ -618,6 +849,7 @@ class Analysis:
                 "instructions": len(body),
                 "bytes": sum(self.instrs[l].length for l in body),
                 "count": sum(self.instrs[l].traced for l in body),
+                "busy_count": sum(self.instrs[l].traced for l in body if l not in self.wait_locs),
                 "callers": sorted(fmt_loc(c) for c in self.callers.get(e, ())),
             }
         needed, total = self.flag_stats()
@@ -634,6 +866,11 @@ class Analysis:
             "jump_tables": {fmt_loc(s): [fmt_loc(e) for e in v]
                             for s, v in sorted(self.jump_tables.items())},
             "sprite0_polls": [fmt_loc(l) for l in sorted(self.sprite0_polls)],
+            "idle_loops": [fmt_loc(l) for l in sorted(self.idle_loops)],
+            "bank_inference": {"routines": [fmt_loc(r) for r in sorted(self.switch_routines)],
+                               "checked_ok": self.bank_check[0],
+                               "disagreed": self.bank_check[1],
+                               "used": len(self.inferred)},
             "vblank_waits": [fmt_loc(l) for l in sorted(self.vblank_waits)],
             "problems": {k: v for k, v in sorted(self.problems.items())},
             "instructions": instrs,

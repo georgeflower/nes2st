@@ -5,6 +5,9 @@
   python -m tools.tracer merge a.json b.json ... --out all.json
   python -m tools.tracer stats trace.json
 
+Progress is shown while it runs; -v adds more detail, -q turns it off.
+Ctrl+C stops a run early and still saves what was traced.
+
 Input script: one line per change, "<frame> <buttons>", buttons separated by
 '+' or spaces, '-' for none. The buttons are held until the next line.
 
@@ -16,34 +19,42 @@ Input script: one line per change, "<frame> <buttons>", buttons separated by
 
 import argparse
 import json
+import os
 import random
 import sys
 
 from .cpu6502 import IllegalOpcode
 from .nes import BUTTONS, NES
 from .trace import Tracer, merge
+from ..progress import Log
 
 
 def parse_input(path):
     events = []
-    with open(path) as f:
-        for n, line in enumerate(f, 1):
-            line = line.split("#", 1)[0].strip()
-            if not line:
+    with open(path, "rb") as f:
+        raw = f.read()
+    # PowerShell 5 writes UTF-16 with "echo ... > file"; newer versions UTF-8
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = raw.decode("utf-16")
+    else:
+        text = raw.decode("utf-8-sig")
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.replace("+", " ").split()
+        try:
+            frame = int(parts[0])
+        except ValueError:
+            sys.exit(f"{path}:{n}: expected a frame number")
+        mask = 0
+        for b in parts[1:]:
+            if b == "-":
                 continue
-            parts = line.replace("+", " ").split()
-            try:
-                frame = int(parts[0])
-            except ValueError:
-                sys.exit(f"{path}:{n}: expected a frame number")
-            mask = 0
-            for b in parts[1:]:
-                if b == "-":
-                    continue
-                if b.upper() not in BUTTONS:
-                    sys.exit(f"{path}:{n}: unknown button {b!r}")
-                mask |= BUTTONS[b.upper()]
-            events.append((frame, mask))
+            if b.upper() not in BUTTONS:
+                sys.exit(f"{path}:{n}: unknown button {b!r}")
+            mask |= BUTTONS[b.upper()]
+        events.append((frame, mask))
     events.sort()
     return events
 
@@ -63,45 +74,95 @@ def mash_input(seed):
 
 
 def cmd_run(args):
-    rom = open(args.rom, "rb").read()
+    log = Log(quiet=args.quiet, verbose=args.verbose)
+    with open(args.rom, "rb") as f:
+        rom = f.read()
     nes = NES(rom, region=args.region)
+    cart = nes.cart
+    log.info(f"ROM {os.path.basename(args.rom)}: mapper {cart.mapper} ({nes.mapper.name}), "
+             f"{cart.prg_banks} x 16 KB PRG, {'CHR RAM' if cart.chr_ram else 'CHR ROM'}, "
+             f"SHA-1 {cart.sha1[:12]}")
     tracer = Tracer(nes)
     if args.input:
-        events = iter(parse_input(args.input))
+        script = parse_input(args.input)
+        events = iter(script)
+        log.info(f"Input: {len(script)} changes from {args.input}")
     elif args.mash is not None:
         events = mash_input(args.mash)
+        log.info(f"Input: random buttons (seed {args.mash})")
     else:
         events = iter([])
+        log.info("Input: none (no buttons pressed)")
+    log.info(f"Running {args.frames} frames ({args.region.upper()}, "
+             f"{args.frames / (50 if args.region == 'pal' else 60):.0f} s of game time). "
+             f"Ctrl+C stops early and still saves the trace.")
+
     nxt = next(events, None)
     held = 0
-    for f in range(args.frames):
-        while nxt is not None and nxt[0] <= f:
-            held = nxt[1]
-            nxt = next(events, None)
-        try:
+    prog = log.progress(args.frames, "frame")
+    seen_regions = set()
+    ram_sites = 0
+    stopped = None
+    try:
+        for f in range(args.frames):
+            while nxt is not None and nxt[0] <= f:
+                held = nxt[1]
+                nxt = next(events, None)
+                log.detail(f"frame {f}: buttons {buttons_str(held)}")
             nes.run_frame(held)
-        except IllegalOpcode as e:
-            tracer.illegal = {"site": tracer.loc(e.pc), "opcode": f"{e.opcode:02X}",
-                              "frame": nes.frame}
-            print(f"stopped: {e} (frame {nes.frame})", file=sys.stderr)
-            break
+            if log.verbose:
+                for region in tracer.executed.keys() - seen_regions:
+                    seen_regions.add(region)
+                    log.detail(f"frame {f}: first code run in {region}")
+                if len(tracer.ram_code) > ram_sites:
+                    if ram_sites == 0:
+                        log.detail(f"frame {f}: code is running from RAM")
+                    ram_sites = len(tracer.ram_code)
+            if f % 10 == 0:
+                sites = sum(len(d) for d in tracer.executed.values())
+                prog.update(f + 1, f"code sites {sites}")
+    except IllegalOpcode as e:
+        tracer.illegal = {"site": tracer.loc(e.pc), "opcode": f"{e.opcode:02X}",
+                          "frame": nes.frame}
+        stopped = f"illegal opcode ${e.opcode:02X} at {tracer.loc(e.pc)} (frame {nes.frame})"
+    except KeyboardInterrupt:
+        stopped = f"stopped by Ctrl+C at frame {nes.frame}"
+    sites = sum(len(d) for d in tracer.executed.values())
+    prog.done(nes.frame, f"code sites {sites}")
+    if stopped:
+        log.info(f"Stopped: {stopped}")
+
     data = tracer.to_json()
     if args.merge_into:
-        data = merge(json.load(open(args.merge_into)), data)
+        log.info(f"Merging with {args.merge_into}")
+        with open(args.merge_into, encoding="utf-8") as f:
+            data = merge(json.load(f), data)
     out = args.out or args.merge_into or "trace.json"
-    with open(out, "w") as f:
+    with open(out, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1)
-    print_stats(data)
-    print(f"wrote {out}")
+    log.info(f"Wrote {out} ({os.path.getsize(out) // 1024} KB)")
+    if not args.quiet:
+        print_stats(data)
+
+
+def buttons_str(mask):
+    names = [n for n, b in BUTTONS.items() if mask & b]
+    return "+".join(names) if names else "-"
 
 
 def cmd_merge(args):
-    data = json.load(open(args.traces[0]))
-    for p in args.traces[1:]:
-        data = merge(data, json.load(open(p)))
-    with open(args.out, "w") as f:
+    log = Log(quiet=args.quiet)
+    data = None
+    for p in args.traces:
+        log.info(f"Reading {p}")
+        with open(p, encoding="utf-8") as f:
+            t = json.load(f)
+        data = t if data is None else merge(data, t)
+    with open(args.out, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1)
-    print_stats(data)
+    log.info(f"Wrote {args.out} ({data['frames']} frames in total)")
+    if not args.quiet:
+        print_stats(data)
 
 
 def print_stats(data):
@@ -132,9 +193,13 @@ def main(argv=None):
     r.add_argument("--mash", type=int, metavar="SEED")
     r.add_argument("--out")
     r.add_argument("--merge-into")
+    r.add_argument("-v", "--verbose", action="store_true",
+                   help="also log button changes and first code run in each bank")
+    r.add_argument("-q", "--quiet", action="store_true", help="no progress output")
     m = sub.add_parser("merge")
     m.add_argument("traces", nargs="+")
     m.add_argument("--out", required=True)
+    m.add_argument("-q", "--quiet", action="store_true")
     s = sub.add_parser("stats")
     s.add_argument("trace")
     args = ap.parse_args(argv)
@@ -143,7 +208,8 @@ def main(argv=None):
     elif args.cmd == "merge":
         cmd_merge(args)
     else:
-        print_stats(json.load(open(args.trace)))
+        with open(args.trace, encoding="utf-8") as f:
+            print_stats(json.load(f))
 
 
 if __name__ == "__main__":

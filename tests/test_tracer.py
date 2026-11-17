@@ -29,7 +29,11 @@ def build_rom():
     op("LDA", "imm", 1)
     L("jsr_table"); op("JSR", "abs", "tablejump")
     a.word("jt0", "jt1")
-    L("jt0"); op("JSR", "abs", 0x8123); op("JMP", "abs", "jt0")  # never taken
+    # never taken: one call with no way to know the bank, one after a bank switch
+    L("jt0"); op("JSR", "abs", 0x8123)
+    op("LDA", "imm", 2); op("JSR", "abs", "mmc1_prg")
+    L("jt0_call"); op("JSR", "abs", 0x8000)
+    op("JMP", "abs", "jt0")
     L("jt1")
     # RTS trick
     op("LDA", "imm", ">rts_target-1"); op("PHA")
@@ -67,6 +71,7 @@ def build_rom():
     L("main")
     L("s0clear"); op("BIT", "abs", 0x2002); op("BVS", "rel", "s0clear")
     L("s0set"); op("BIT", "abs", 0x2002); op("BVC", "rel", "s0set")
+    L("s0and"); op("LDA", "abs", 0x2002); op("AND", "imm", 0x40); op("BEQ", "rel", "s0and")
     op("INC", "zp", 0x12)
     op("JMP", "abs", "main")
 

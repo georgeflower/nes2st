@@ -45,13 +45,18 @@ class AnalyzerTest(unittest.TestCase):
         sites = [l for l, _, _ in self.an.unresolved]
         self.assertEqual(sites, [loc(self.lb, "jt0")])
 
+    def test_bank_inference(self):
+        self.assertEqual(self.an.switch_routines, {loc(self.lb, "mmc1_prg")})
+        self.assertEqual(self.an.bank_check[:2], (2, 0))  # both traced calls agree
+        self.assertEqual(self.an.inferred, [(loc(self.lb, "jt0_call"), ("b2", 0x8000))])
+
     def test_functions(self):
         f = self.an.functions
         for name in ("reset", "mmc1_prg", "tablejump", "addsub", "cmpsub", "nmi"):
             self.assertIn(loc(self.lb, name), f, name)
         self.assertIn(("b1", 0x8000), f)
         self.assertIn(("ram", 0x0300), f)
-        self.assertEqual(len(self.an.callers[loc(self.lb, "mmc1_prg")]), 2)
+        self.assertEqual(len(self.an.callers[loc(self.lb, "mmc1_prg")]), 3)  # incl. the untaken path
 
     def test_flag_liveness(self):
         lo = self.an.live_out
@@ -70,7 +75,8 @@ class AnalyzerTest(unittest.TestCase):
         self.assertEqual(len(P["dropped_return"]), 1)
         self.assertEqual(len(P["ram_code"]), 1)
         self.assertIn(f"copied from b3:{self.lb['ramcode']:04X}", P["ram_code"][0])
-        self.assertEqual(self.an.sprite0_polls, [loc(self.lb, "s0clear"), loc(self.lb, "s0set")])
+        self.assertEqual(self.an.sprite0_polls,
+                         [loc(self.lb, "s0clear"), loc(self.lb, "s0set"), loc(self.lb, "s0and")])
         self.assertEqual(self.an.vblank_waits, [loc(self.lb, "vbw")])
         ovl = [x for x in P["overlap"] if x.startswith(f"b3:{self.lb['ovl_c']:04X}")]
         self.assertEqual(len(ovl), 1)

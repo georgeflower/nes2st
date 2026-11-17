@@ -66,6 +66,13 @@ random input, and later the play-through bot.
   (with where it was copied from, and whether it changes), sprite 0 and
   vblank busy-waits, overlapping instructions, pointers that reach more than
   one kind of memory, jumps into a switched bank with no known target.
+- Finds the bank-switch routine (the routine that writes the bank register
+  in the traces) and works out the bank for calls into a switched bank from
+  the `LDA #n / JSR <switch>` before them. The rule is first checked against
+  every such call in the traces and only used if none disagree. On Zelda this
+  should settle the 33 calls the first report could not.
+- Busy-wait loops (sprite 0, vblank, a RAM flag the NMI sets, a JMP to
+  itself) are listed and left out of the hottest-function counts.
 - Writes a draft hints file for the game config.
 
 Still to add: importing Mesen/FCEUX code-data logger (CDL) files as coverage.

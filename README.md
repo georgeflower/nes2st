@@ -42,6 +42,10 @@ python -m tools.tracer stats trace.json
 - `--mash SEED` presses random buttons instead. Crude, but it gets through
   title screens.
 - `--region` is `pal` (default) or `ntsc`.
+- While it runs it shows frames done, speed, time left and how many
+  instructions have run so far. `-v` also logs button changes and the first
+  time code runs in each bank or in RAM; `-q` turns all of it off.
+- Ctrl+C stops a run early and still saves the trace.
 - Traces from several runs can be merged; the more of the game is played, the
   more of the code is known.
 
@@ -59,19 +63,37 @@ number), `ram:<address>` and `wram:<address>`.
 python -m tools.analyzer GAME.nes trace.json [more traces...] --out-dir out
 ```
 
+It logs each step as it goes (finding code, jump tables, functions, the flag
+passes) with timings; `-q` turns that off.
+
 Writes three files to `out/`:
 
 - `codemap.json`: every known instruction (ran or found by following
   branches), which flags each one must keep for later code, functions with
   callers and run counts, jump tables, bank layout;
 - `report.md`: the readable summary. Bank coverage, how many flag results
-  are ever read, the hottest functions (where to hand-write ST versions), and
-  a list of everything the translator needs help with: RTS/RTI used as jumps,
+  are ever read, the hottest functions (where to hand-write ST versions; busy
+  wait loops left out), the bank-switch routine, and a list of everything the
+  translator needs help with: RTS/RTI used as jumps,
   JSRs followed by inline tables or text, indirect jumps, code in RAM (and
   where in ROM it was copied from), sprite 0 and vblank busy-waits,
   overlapping instructions, jumps into a switched bank with no known target;
 - `hints.toml`: a draft of the hints section of the game config, to check and
   copy over.
+
+## On Windows (PowerShell)
+
+Run from the repo folder, with paths as usual:
+
+```
+python -m tools.tracer run .\zelda.nes --frames 3000 --input .\play.txt --out z1.json
+python -m tools.analyzer .\zelda.nes z1.json --out-dir out
+```
+
+Button scripts made with `echo ... > play.txt` in Windows PowerShell are
+UTF-16; the tracer reads those as well as UTF-8. If the progress line does
+not redraw in place (some editors' built-in terminals), it prints a new line
+every few seconds instead.
 
 ## Tests
 
