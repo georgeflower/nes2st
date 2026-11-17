@@ -274,6 +274,8 @@ class Analysis:
                 continue  # inline data (text, parameters), not a jump table
             self.jump_tables[site] = entries
             for e in entries:
+                if e[0] == "?":
+                    continue  # bank unknown: nothing to explore
                 self.entries[e].add("jump_table")
                 if e not in seen:
                     work.append(e)
@@ -302,13 +304,22 @@ class Analysis:
 
     def _scan_table(self, site, jsr):
         """Words after a table-dispatch JSR. Stops at known code, at the
-        first entry target, at an address outside ROM, or after 128."""
+        first entry target, at an address outside ROM, or after 256.
+        An entry into a switched bank takes its bank from the traces when
+        the traces jumped to that address; otherwise it is kept as
+        ("?", addr): bank unknown."""
         if not site[0].startswith("b"):
             return []  # table in RAM: contents unknown statically
+        if not hasattr(self, "_ind_by_addr"):
+            self._ind_by_addr = defaultdict(set)
+            for tg in self.trace.get("indirect_jumps", {}).values():
+                for t in tg:
+                    t = parse_loc(t)
+                    self._ind_by_addr[t[1]].add(t)
         start = (site[0], (site[1] + 3) & 0xFFFF)
         entries, pos = [], start
         targets = set()
-        for _ in range(128):
+        for _ in range(256):
             if pos[1] & 0x3FFF > 0x3FFE:
                 break
             if pos in targets:
@@ -321,7 +332,8 @@ class Analysis:
                 break
             tgt = self.resolve(pos, word)
             if tgt is None:
-                break
+                seen_there = self._ind_by_addr.get(word, set())
+                tgt = next(iter(seen_there)) if len(seen_there) == 1 else ("?", word)
             entries.append(tgt)
             targets.add(tgt)
             pos = (pos[0], pos[1] + 2)
@@ -646,6 +658,11 @@ class Analysis:
             ent = self.jump_tables.get(parse_loc(s))
             what = (f"jump table of {len(ent)} entries follows (estimated)" if ent
                     else "inline data follows (text or parameters), not addresses")
+            unknown = [e for e in ent or () if e[0] == "?"]
+            if unknown:
+                what += (f"; {len(unknown)} of them point into a switched bank that the "
+                         f"traces never jumped to ({', '.join(f'${e[1]:04X}' for e in unknown[:6])}"
+                         f"{', ...' if len(unknown) > 6 else ''})")
             P["dropped_return"].append(
                 f"{s}: JSR {fmt_loc(tgt) if tgt else '?'} never returns here; {what}")
         for s, kinds in tr.get("stack_sites", {}).items():

@@ -71,6 +71,14 @@ random input, and later the play-through bot.
   the `LDA #n / JSR <switch>` before them. The rule is first checked against
   every such call in the traces and only used if none disagree. On Zelda this
   should settle the 33 calls the first report could not.
+- Jump tables keep going past entries that point into a switched bank. The
+  bank comes from the traces when they jumped there; otherwise the entry is
+  marked bank-unknown and listed in the report.
+- Still open: calls into a switched bank from fixed-bank code that has no
+  bank switch in front of it (it runs with whatever bank its caller mapped).
+  Plan: the tracer records which bank was mapped each time fixed-bank code
+  ran, and the analyzer carries the "bank in effect" from callers into the
+  routines they call.
 - Busy-wait loops (sprite 0, vblank, a RAM flag the NMI sets, a JMP to
   itself) are listed and left out of the hottest-function counts.
 - Writes a draft hints file for the game config.

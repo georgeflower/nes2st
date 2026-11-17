@@ -67,6 +67,7 @@ def build_rom():
     op("LDA", "imm", 2); op("STA", "abs", 0x4014)
     op("LDA", "imm", 0x18); op("STA", "abs", 0x2001)
     op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    op("JSR", "abs", "do_tab2")
     L("vbw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vbw")
     L("main")
     L("s0clear"); op("BIT", "abs", 0x2002); op("BVS", "rel", "s0clear")
@@ -77,6 +78,13 @@ def build_rom():
 
     L("addsub"); op("LDA", "imm", 1); op("ADC", "imm", 1); op("STA", "zp", 0x16); op("RTS")
     L("cmpsub"); L("cmp_lda"); op("LDA", "zp", 0x16); L("cmp_cmp"); op("CMP", "imm", 3); op("RTS")
+    # jump table with entries into the switched bank: one the trace takes
+    # (bank 2 is mapped), one it never takes
+    L("do_tab2"); op("LDA", "imm", 2)
+    L("jsr_tab2"); op("JSR", "abs", "tablejump")
+    a.word("t2a", "t2b", 0x8000, 0x8123)
+    L("t2a"); op("RTS")
+    L("t2b"); op("RTS")
     L("readptr"); op("LDA", "indy", 0x20); op("RTS")
 
     L("mmc1_prg")
@@ -129,7 +137,7 @@ class TracerTest(unittest.TestCase):
     def test_program_ran(self):
         ram = self.nes.bus.ram
         self.assertEqual(ram[0x14], 0x11, "bank 1 routine")
-        self.assertEqual(ram[0x15], 2, "bank 2 routine")
+        self.assertEqual(ram[0x15], 4, "bank 2 routine (direct and through the table)")
         self.assertEqual(ram[0x13], 0x42, "RAM routine")
         self.assertGreaterEqual(ram[0x11], 8, "NMI once per frame")
         self.assertGreaterEqual(ram[0x12], 8, "sprite-0 loop once per frame")
@@ -147,7 +155,7 @@ class TracerTest(unittest.TestCase):
 
     def test_jump_table(self):
         lb = self.labels
-        self.assertEqual(self.data["indirect_jumps"][L(lb, "table_jmp")], [L(lb, "jt1")])
+        self.assertEqual(self.data["indirect_jumps"][L(lb, "table_jmp")], ["b2:8000", L(lb, "jt1")])
         self.assertIn(L(lb, "jsr_table"), self.data["dropped_returns"])
 
     def test_rts_trick(self):

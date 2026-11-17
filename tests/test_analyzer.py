@@ -41,6 +41,13 @@ class AnalyzerTest(unittest.TestCase):
         # no fall-through into the table bytes
         self.assertNotIn((site[0], site[1] + 3), self.an.instrs)
 
+    def test_jump_table_into_switched_bank(self):
+        site = loc(self.lb, "jsr_tab2")
+        self.assertEqual(self.an.jump_tables[site],
+                         [loc(self.lb, "t2a"), loc(self.lb, "t2b"), ("b2", 0x8000), ("?", 0x8123)])
+        msg = [m for m in self.an.problems["dropped_return"] if m.startswith(f"b3:{self.lb['jsr_tab2']:04X}")]
+        self.assertIn("$8123", msg[0])
+
     def test_unresolved_call(self):
         sites = [l for l, _, _ in self.an.unresolved]
         self.assertEqual(sites, [loc(self.lb, "jt0")])
@@ -72,7 +79,7 @@ class AnalyzerTest(unittest.TestCase):
     def test_problems(self):
         P = self.an.problems
         self.assertEqual(len(P["rts_trick"]), 1)
-        self.assertEqual(len(P["dropped_return"]), 1)
+        self.assertEqual(len(P["dropped_return"]), 2)
         self.assertEqual(len(P["ram_code"]), 1)
         self.assertIn(f"copied from b3:{self.lb['ramcode']:04X}", P["ram_code"][0])
         self.assertEqual(self.an.sprite0_polls,
