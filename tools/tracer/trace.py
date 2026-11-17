@@ -47,6 +47,7 @@ class Tracer:
         self.calls = defaultdict(set)             # JSR site -> target
         self.ram_code = {}                        # RAM/WRAM site -> instruction bytes (hex), first seen
         self.ram_code_changed = set()             # RAM/WRAM sites whose bytes changed between runs
+        self.mapped = defaultdict(set)            # JSR/JMP site outside $8000-$BFFF -> banks at $8000
         self.illegal = None
         # shadow call stack: entries (sp_after_push, return_pc, site, kind)
         self._shadow = []
@@ -80,6 +81,11 @@ class Tracer:
         sh = self._shadow
         if r == "ram" or r == "wram":
             self._note_ram_code(site, pc, opcode, mode)
+
+        if (mn == "JSR" or mn == "JMP") and not 0x8000 <= pc < 0xC000:
+            banks = self.mapped[site]
+            if len(banks) < 16:
+                banks.add(self.nes.mapper.prg_offset(0x8000) // 0x4000)
 
         if mn == "JSR":
             self.calls[site].add(self.loc(ea))
@@ -171,6 +177,7 @@ class Tracer:
             "mem_regions": sets(self.mem_regions),
             "ram_code": dict(sorted(self.ram_code.items())),
             "ram_code_changed": sorted(self.ram_code_changed),
+            "mapped": {k: [f"b{b}" for b in sorted(v)] for k, v in sorted(self.mapped.items())},
             "illegal": self.illegal,
         }
 
@@ -187,10 +194,10 @@ def merge(a, b):
         for addr, n in d.items():
             tgt[addr] = tgt.get(addr, 0) + n
     out["executed"] = {r: dict(sorted(d.items())) for r, d in sorted(ex.items())}
-    for key in ("calls", "indirect_jumps", "rts_jumps", "rti_jumps", "interrupts",
+    for key in ("calls", "indirect_jumps", "rts_jumps", "rti_jumps", "interrupts", "mapped",
                 "stack_sites", "bank_writes", "mem_regions"):
-        m = {k: set(v) for k, v in a[key].items()}
-        for k, v in b[key].items():
+        m = {k: set(v) for k, v in a.get(key, {}).items()}
+        for k, v in b.get(key, {}).items():
             m.setdefault(k, set()).update(v)
         out[key] = {k: sorted(v) for k, v in sorted(m.items())}
     for key in ("dropped_returns",):

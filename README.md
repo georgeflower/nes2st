@@ -48,6 +48,9 @@ python -m tools.tracer stats trace.json
 - Ctrl+C stops a run early and still saves the trace.
 - Traces from several runs can be merged; the more of the game is played, the
   more of the code is known.
+- It also records which bank is mapped at $8000 each time fixed-bank code
+  makes a JSR or JMP. Traces made before this still work, but re-tracing gives
+  the analyzer more to check against.
 
 Supported mappers so far: NROM (0), MMC1 (1), UxROM (2), CNROM (3), AxROM (7).
 

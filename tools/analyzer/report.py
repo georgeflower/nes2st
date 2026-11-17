@@ -30,6 +30,12 @@ SECTIONS = [
      "Usually a branch that never goes that way in practice, falling into data. Check if any "
      "point at real code."),
     ("banking", "Banking", ""),
+    ("bank_choice", "Calls and tables that depend on the caller's bank",
+     "This code is reached with different banks mapped, so the target is picked at run time "
+     "from the bank that is mapped. Nothing to do unless one of the banks listed is wrong."),
+    ("effect_bank", "Calls into a switched bank worked out from the bank in effect",
+     "The fixed-bank code here always runs with the same bank mapped: the bank of the code "
+     "that called it, or the bank the traces saw."),
     ("inferred_bank", "Calls into a switched bank worked out from the code",
      "Each of these follows an 'LDA #bank / JSR <bank-switch routine>'. The same rule was checked "
      "against every such call in the traces first."),
@@ -78,6 +84,15 @@ def report_md(an, rom_name, trace_frames):
                   f"Working out the bank from 'LDA #n / JSR' was checked against {bi['checked_ok']} "
                   f"calls in the traces ({bi['disagreed']} disagreed) and used for {bi['used']} "
                   f"calls/jumps that did not run.", ""]
+        bf = j["bank_flow"]
+        if bf["checked_ok"] or bf["disagreed"]:
+            lines += [f"Bank in effect (which bank fixed-bank code runs with, carried from the "
+                      f"callers): checked against {bf['checked_ok']} JSR/JMP sites where the "
+                      f"traces saw the bank ({bf['disagreed']} disagreed).", ""]
+            for ex in bf["examples"]:
+                lines.append(f"- {ex}")
+            if bf["examples"]:
+                lines.append("")
 
     lines += ["## Things the translator needs help with", ""]
     any_problem = False

@@ -74,11 +74,15 @@ random input, and later the play-through bot.
 - Jump tables keep going past entries that point into a switched bank. The
   bank comes from the traces when they jumped there; otherwise the entry is
   marked bank-unknown and listed in the report.
-- Still open: calls into a switched bank from fixed-bank code that has no
-  bank switch in front of it (it runs with whatever bank its caller mapped).
-  Plan: the tracer records which bank was mapped each time fixed-bank code
-  ran, and the analyzer carries the "bank in effect" from callers into the
-  routines they call.
+- Bank in effect: fixed-bank code runs with whatever bank its caller
+  mapped. The tracer records the bank mapped at every fixed-bank JSR/JMP;
+  the analyzer carries the bank from callers into the routines they call
+  (code in bank n calling the fixed bank passes n; `LDA #n / JSR <switch>`
+  maps n; routines that switch banks pass on what was mapped at their RTS;
+  NMI/IRQ start with any bank). It is first worked out without the trace
+  data and checked against it, and only trusted if nothing disagrees. Calls
+  and table entries that always run under one bank get that bank; ones that
+  run under several are marked for a run-time choice in the translated code.
 - Busy-wait loops (sprite 0, vblank, a RAM flag the NMI sets, a JMP to
   itself) are listed and left out of the hottest-function counts.
 - Writes a draft hints file for the game config.

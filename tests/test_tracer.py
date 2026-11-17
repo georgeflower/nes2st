@@ -103,7 +103,13 @@ def build_rom():
 
     L("ramcode"); a.byte(0xA9, 0x42, 0x85, 0x13, 0x60)       # LDA #$42 / STA $13 / RTS
 
-    L("nmi"); op("INC", "zp", 0x11); op("RTI")
+    L("nmi"); op("INC", "zp", 0x11)
+    op("LDA", "imm", 0); op("BNE", "rel", "nmi_never")
+    op("RTI")
+    L("nmi_never"); op("JSR", "abs", 0x8456); op("RTI")   # NMI: any bank can be mapped
+    # called from bank 1 and bank 2 code; its untaken call depends on the caller
+    L("helper2"); op("LDA", "imm", 0); op("BNE", "rel", "h2x"); op("RTS")
+    L("h2x"); op("JSR", "abs", 0x8200); op("RTS")
     L("irq"); op("RTI")
     fixed = bytearray(a.assemble())
     fixed += bytes(0x4000 - len(fixed))
@@ -111,11 +117,19 @@ def build_rom():
                                   a.labels["reset"] & 0xFF, a.labels["reset"] >> 8,
                                   a.labels["irq"] & 0xFF, a.labels["irq"] >> 8))
 
-    b1 = Asm(0x8000)
-    b1.op("LDA", "imm", 0x11); b1.op("STA", "zp", 0x14); b1.op("RTS")
-    b2 = Asm(0x8000)
-    b2.op("INC", "zp", 0x15); b2.op("INC", "zp", 0x15); b2.op("RTS")
-    rom = ines([bytes(16), b1.assemble(), b2.assemble(), bytes(fixed)], mapper=1)
+    def banked(ops):
+        b = Asm(0x8000)
+        b.extern = a.labels
+        for o in ops:
+            b.op(*o)
+        out = bytearray(b.assemble())
+        out += bytes(0x300 - len(out))
+        for off in (0x123, 0x200, 0x2F0):
+            out[off] = 0x60  # RTS at $8123, $8200, $82F0
+        return bytes(out)
+    b1 = banked([("JSR", "abs", "helper2"), ("LDA", "imm", 0x11), ("STA", "zp", 0x14), ("RTS",)])
+    b2 = banked([("JSR", "abs", "helper2"), ("INC", "zp", 0x15), ("INC", "zp", 0x15), ("RTS",)])
+    rom = ines([bytes(16), b1, b2, bytes(fixed)], mapper=1)
     return rom, a.labels
 
 

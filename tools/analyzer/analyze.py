@@ -12,6 +12,8 @@ from tools.tracer.cpu6502 import (TABLE, MODE_LEN, MODE_NAME, IMP, ACC, IMM,
 from tools.tracer.nes import NES
 from tools.progress import Log
 
+from .banks import ANY, BankFlow, fmt_banks
+
 # flag bits for liveness
 FN, FZ, FC, FV = 1, 2, 4, 8
 ALL = FN | FZ | FC | FV
@@ -115,6 +117,12 @@ class Analysis:
         self.inferred = []         # (site, target loc) resolved from LDA #n / JSR switch
         self.bank_check = (0, 0, [])  # agree, disagree, examples
         self.idle_loops = []
+        self.power_on_bank = self.nes.mapper.prg_offset(0x8000) // 0x4000
+        self.site_banks = {}       # site -> target locs worked out from the bank in effect
+        self.bank_choice = {}      # site -> banks it can be called under (runtime choice)
+        self.bank_states = {}      # fixed-bank/RAM loc -> set of banks mapped at $8000
+        self.flow_check = (0, 0, [])
+        self.effect_resolved = []  # (site, target loc)
         self._window_banks()
         fw = ", ".join(f"${k:04X} = {('b%d' % v) if v is not None else 'switched'}"
                        for k, v in self.fixed.items())
@@ -292,6 +300,7 @@ class Analysis:
             for nxt in self.successors(ins, record=True):
                 if nxt not in seen:
                     work.append(nxt)
+        self._seen = seen
         n_entries = sum(len(e) for e in self.jump_tables.values())
         self.log.info(f"{len(self.jump_tables)} jump tables with {n_entries} entries; "
                       f"{len(self.instrs)} instructions in total")
@@ -300,7 +309,95 @@ class Analysis:
                           f"from the bank-switch call before them")
         if self.unresolved:
             self.log.info(f"{len(self.unresolved)} calls/jumps into a switched bank "
-                          f"are still unknown")
+                          f"not known yet")
+
+    def _walk(self, work):
+        """Explore from more starting points (after the bank flow found some)."""
+        seen = self._seen
+        while work:
+            loc = work.pop()
+            if loc in seen:
+                continue
+            seen.add(loc)
+            ins = self.decode(loc)
+            if ins is None:
+                if loc[0].startswith("b"):
+                    self.problems["data_reached"].append(
+                        f"{fmt_loc(loc)}: code path runs into a byte that is not a valid instruction")
+                continue
+            if not ins.traced:
+                ins.static = True
+            for nxt in self.successors(ins, record=True):
+                if nxt not in seen:
+                    work.append(nxt)
+
+    # -- bank in effect ------------------------------------------------------
+    def bank_flow(self):
+        """Work out the bank mapped at $8000 in fixed-bank code and use it
+        for calls, jumps and table entries into $8000-$BFFF. Returns new
+        code locations to explore."""
+        flow = BankFlow(self)
+        if not flow.applicable():
+            return []
+        if self.trace.get("mapped"):
+            plain = flow.run(use_trace=False)
+            self.flow_check = flow.check(plain)
+            agree, disagree, bad = self.flow_check
+            if getattr(self, "_flow_logged", False):
+                pass
+            elif disagree:
+                self.log.info(f"Bank in effect: disagrees with the traces at {disagree} "
+                              f"place(s), e.g. {bad[0]}; only trace-backed results used")
+            else:
+                self.log.info(f"Bank in effect: checked against {agree} traced calls/jumps, "
+                              f"all agree")
+            self._flow_logged = True
+        st = flow.run(use_trace=True)
+        self.bank_states = st
+        trust_flow = self.flow_check[1] == 0
+        new = []
+
+        def usable(loc):
+            banks = st.get(loc, set())
+            if not banks or ANY in banks:
+                return None
+            if not trust_flow:
+                seen = {int(b[1:]) for b in self.trace.get("mapped", {}).get(fmt_loc(loc), [])}
+                if not seen or seen != banks:
+                    return None
+            return banks
+
+        # calls and jumps with no known bank
+        still = []
+        for site, addr, why in self.unresolved:
+            banks = usable(site) if flow.free(site) else None
+            if banks is None:
+                still.append((site, addr, why))
+                continue
+            locs = [(f"b{b}", addr) for b in sorted(banks)]
+            self.site_banks[site] = locs
+            if len(banks) > 1:
+                self.bank_choice[site] = sorted(banks)
+            else:
+                self.effect_resolved.append((site, locs[0]))
+            new += locs
+        self.unresolved = still
+        # table entries with no known bank
+        for site, ents in self.jump_tables.items():
+            if not any(e[0] == "?" for e in ents):
+                continue
+            banks = usable(site) if flow.free(site) else None
+            if banks is None or len(banks) != 1:
+                if banks:
+                    self.bank_choice[site] = sorted(banks)
+                continue
+            b = next(iter(banks))
+            for i, e in enumerate(ents):
+                if e[0] == "?":
+                    ents[i] = (f"b{b}", e[1])
+                    self.entries[ents[i]].add("jump_table")
+                    new.append(ents[i])
+        return [l for l in new if l not in self._seen]
 
     def _scan_table(self, site, jsr):
         """Words after a table-dispatch JSR. Stops at known code, at the
@@ -367,6 +464,9 @@ class Analysis:
         return [o for o in out if o is not None]
 
     def _targets(self, ins, record):
+        if ins.loc in self.site_banks:
+            return sorted(set(self.site_banks[ins.loc])
+                          | set(self._site_targets("calls", ins.loc) if ins.mn == "JSR" else ()))
         t = self.resolve(ins.loc, ins.target())
         traced = []
         if ins.mn == "JSR":
@@ -660,9 +760,13 @@ class Analysis:
                     else "inline data follows (text or parameters), not addresses")
             unknown = [e for e in ent or () if e[0] == "?"]
             if unknown:
-                what += (f"; {len(unknown)} of them point into a switched bank that the "
-                         f"traces never jumped to ({', '.join(f'${e[1]:04X}' for e in unknown[:6])}"
-                         f"{', ...' if len(unknown) > 6 else ''})")
+                addrs = sorted({e[1] for e in unknown})
+                what += (f"; {len(unknown)} of them point into a switched bank and the bank "
+                         f"is not known ({', '.join(f'${a:04X}' for a in addrs[:6])}"
+                         f"{', ...' if len(addrs) > 6 else ''})")
+                if parse_loc(s) in self.bank_choice:
+                    what += (f"; this table is reached with "
+                             f"{fmt_banks(set(self.bank_choice[parse_loc(s)]))} mapped")
             P["dropped_return"].append(
                 f"{s}: JSR {fmt_loc(tgt) if tgt else '?'} never returns here; {what}")
         for s, kinds in tr.get("stack_sites", {}).items():
@@ -674,6 +778,16 @@ class Analysis:
         for loc, t in self.inferred:
             ins = self.instrs[loc]
             P["inferred_bank"].append(f"{fmt_loc(loc)}: {ins.text()} goes to {fmt_loc(t)}")
+        for loc, t in self.effect_resolved:
+            ins = self.instrs[loc]
+            P["effect_bank"].append(f"{fmt_loc(loc)}: {ins.text()} goes to {fmt_loc(t)}")
+        for loc, banks in sorted(self.bank_choice.items()):
+            ins = self.instrs[loc]
+            what = ins.text() if ins.mn != "JSR" or loc not in self.jump_tables else \
+                f"jump table after {ins.text()}"
+            P["bank_choice"].append(
+                f"{fmt_loc(loc)}: {what} runs with {fmt_banks(set(banks))} mapped, "
+                f"depending on the caller; the translator picks at run time")
         for s, regs in tr.get("mem_regions", {}).items():
             regs = set(regs)
             if len(regs) > 1 or regs & {"ppu", "apu", "exp"}:
@@ -809,6 +923,16 @@ class Analysis:
     def run(self):
         self.explore()
         self.build_functions()
+        for rnd in range(6):
+            new = self.bank_flow()
+            if not new:
+                break
+            self.log.info(f"Bank in effect gave {len(new)} new places to look for code")
+            self._walk(list(new))
+            self.build_functions()
+        if self.effect_resolved or self.bank_choice:
+            self.log.info(f"Bank in effect: {len(self.effect_resolved)} calls/jumps settled, "
+                          f"{len(self.bank_choice)} depend on the caller (chosen at run time)")
         self.liveness()
         self.log.info("Checking for things the translator needs help with")
         self.detect()
@@ -858,6 +982,8 @@ class Analysis:
                 "live_out": flags_str(self.live_out.get(l, ALL)),
                 "func": sorted(fmt_loc(e) for e in self.member_of.get(l, ())),
             }
+            if l in self.bank_states:
+                instrs[fmt_loc(l)]["banks"] = fmt_banks(self.bank_states[l])
         funcs = {}
         for e in sorted(self.functions):
             body = self.functions[e]
@@ -888,6 +1014,11 @@ class Analysis:
                                "checked_ok": self.bank_check[0],
                                "disagreed": self.bank_check[1],
                                "used": len(self.inferred)},
+            "bank_flow": {"checked_ok": self.flow_check[0], "disagreed": self.flow_check[1],
+                          "examples": self.flow_check[2][:10],
+                          "settled": len(self.effect_resolved),
+                          "runtime_choice": {fmt_loc(k): [f"b{b}" for b in v]
+                                             for k, v in sorted(self.bank_choice.items())}},
             "vblank_waits": [fmt_loc(l) for l in sorted(self.vblank_waits)],
             "problems": {k: v for k, v in sorted(self.problems.items())},
             "instructions": instrs,

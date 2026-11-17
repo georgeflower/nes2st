@@ -44,13 +44,27 @@ class AnalyzerTest(unittest.TestCase):
     def test_jump_table_into_switched_bank(self):
         site = loc(self.lb, "jsr_tab2")
         self.assertEqual(self.an.jump_tables[site],
-                         [loc(self.lb, "t2a"), loc(self.lb, "t2b"), ("b2", 0x8000), ("?", 0x8123)])
-        msg = [m for m in self.an.problems["dropped_return"] if m.startswith(f"b3:{self.lb['jsr_tab2']:04X}")]
-        self.assertIn("$8123", msg[0])
+                         [loc(self.lb, "t2a"), loc(self.lb, "t2b"), ("b2", 0x8000), ("b2", 0x8123)])
 
     def test_unresolved_call(self):
+        # only reachable from the NMI, which can run under any bank
         sites = [l for l, _, _ in self.an.unresolved]
-        self.assertEqual(sites, [loc(self.lb, "jt0")])
+        self.assertEqual(sites, [loc(self.lb, "nmi_never")])
+
+    def test_bank_in_effect(self):
+        an = self.an
+        self.assertEqual(an.flow_check[1], 0)
+        self.assertGreater(an.flow_check[0], 0)
+        # jt0 only runs after bank 2 was mapped
+        self.assertIn((loc(self.lb, "jt0"), ("b2", 0x8123)), an.effect_resolved)
+        # helper2 is called from bank 1 and bank 2 code
+        self.assertEqual(an.bank_choice, {loc(self.lb, "h2x"): [1, 2]})
+        self.assertEqual(an.site_banks[loc(self.lb, "h2x")], [("b1", 0x8200), ("b2", 0x8200)])
+
+    def test_tracer_records_mapped_bank(self):
+        mapped = self.trace["mapped"]
+        self.assertEqual(mapped[f"b3:{self.lb['call_b1']:04X}"], ["b1"])
+        self.assertEqual(mapped[f"b3:{self.lb['call_b2']:04X}"], ["b2"])
 
     def test_bank_inference(self):
         self.assertEqual(self.an.switch_routines, {loc(self.lb, "mmc1_prg")})
