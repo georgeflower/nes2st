@@ -68,8 +68,8 @@ def report_md(an, rom_name, trace_frames):
     hot = sorted(j["functions"].items(), key=lambda kv: -kv[1]["busy_count"])[:20]
     lines += ["## Hottest functions", "",
               "Where the CPU time goes in the traces, not counting busy-wait loops. Good candidates "
-              "for hand-written ST versions. A function's count includes code it jumps to (but not "
-              "code it calls).", "",
+              "for hand-written ST versions. A function's count is its own code only: not what it "
+              "calls, and not other functions it jumps into.", "",
               "| function | instructions run | size (bytes) | entered by |", "|---|---:|---:|---|"]
     for f, info in hot:
         if info["busy_count"] == 0:

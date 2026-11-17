@@ -855,6 +855,18 @@ class Analysis:
                     f"{fmt_loc(l)} starts inside {fmt_loc(o.loc)} ({o.text()}): "
                     f"overlapping instructions, often a BIT used to skip bytes")
 
+    def self_loops(self):
+        """JMPs and branches that jump to themselves (traced): idle loops."""
+        out = set()
+        for l, ins in self.instrs.items():
+            if not ins.traced:
+                continue
+            if ins.mn in BRANCHES or (ins.mn == "JMP" and ins.mode == ABS):
+                tgt = self.resolve(l, ins.target()) if l[0].startswith("b") else (l[0], ins.target())
+                if tgt == l:
+                    out.add(l)
+        return out
+
     def _polls(self):
         """Busy-wait loops: on sprite 0 hit, on vblank, or on a RAM flag
         that the NMI sets (or a JMP to itself). The instructions in them are
@@ -987,12 +999,19 @@ class Analysis:
         funcs = {}
         for e in sorted(self.functions):
             body = self.functions[e]
+            # code that belongs to other functions this one jumps into
+            # (tail calls, shared tails) is not counted as its own work
+            others = set()
+            for o in body:
+                if o != e and o in self.functions:
+                    others |= self.functions[o]
+            own = body - others
             funcs[fmt_loc(e)] = {
                 "entered_by": sorted(self.func_kind[e]),
                 "instructions": len(body),
                 "bytes": sum(self.instrs[l].length for l in body),
                 "count": sum(self.instrs[l].traced for l in body),
-                "busy_count": sum(self.instrs[l].traced for l in body if l not in self.wait_locs),
+                "busy_count": sum(self.instrs[l].traced for l in own if l not in self.wait_locs),
                 "callers": sorted(fmt_loc(c) for c in self.callers.get(e, ())),
             }
         needed, total = self.flag_stats()

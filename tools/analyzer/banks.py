@@ -122,6 +122,21 @@ class BankFlow:
         exit_state = defaultdict(set)
         waiting = defaultdict(set)  # function -> call sites waiting for its exit state
 
+        def add_exit(l, banks):
+            """Code at l leaves the fixed bank for good (RTS, or a jump into
+            banked code whose RTS returns to our caller): whoever called the
+            functions holding l gets these banks back."""
+            for f in an.member_of.get(l, ()):
+                if self.free(f) and not transparent.get(f, True):
+                    before = len(exit_state[f])
+                    exit_state[f] |= banks
+                    if len(exit_state[f]) != before:
+                        for w in waiting[f]:
+                            add(w, exit_state[f])
+
+        def banked(t):
+            return t[0].startswith("b") and not self.free(t)
+
         while work:
             l = work.pop()
             ins = an.instrs[l]
@@ -153,14 +168,10 @@ class BankFlow:
                     add(fall, s)
                 for e in an.jump_tables.get(l, ()):
                     add(e, s)
+                    if banked(e):
+                        add_exit(l, {int(e[0][1:])})
             elif ins.mn == "RTS":
-                for f in an.member_of.get(l, ()):
-                    if self.free(f) and not transparent.get(f, True):
-                        before = len(exit_state[f])
-                        exit_state[f] |= s
-                        if len(exit_state[f]) != before:
-                            for w in waiting[f]:
-                                add(w, exit_state[f])
+                add_exit(l, s)
                 for t in an._site_targets("rts_jumps", l):
                     add(t, s)
             elif l in dispatch_jmps:
@@ -171,6 +182,8 @@ class BankFlow:
             else:
                 for t in an.successors(ins):
                     add(t, s)
+                    if ins.mn == "JMP" and banked(t):
+                        add_exit(l, {int(t[0][1:])})
         return st
 
     # -- checking against the traces ----------------------------------------
@@ -179,11 +192,12 @@ class BankFlow:
         the traces saw."""
         agree = disagree = 0
         bad = []
+        idle = self.an.self_loops()
         for site, banks in self.an.trace.get("mapped", {}).items():
             r, a = site.split(":")
             l = (r, int(a, 16))
-            if l not in st:
-                continue
+            if l not in st or l in idle:
+                continue  # an idle loop sees whatever bank the NMI left
             seen = {int(b[1:]) for b in banks}
             pred = st[l]
             if ANY in pred:

@@ -79,7 +79,10 @@ random input, and later the play-through bot.
   the analyzer carries the bank from callers into the routines they call
   (code in bank n calling the fixed bank passes n; `LDA #n / JSR <switch>`
   maps n; routines that switch banks pass on what was mapped at their RTS;
-  NMI/IRQ start with any bank). It is first worked out without the trace
+  NMI/IRQ start with any bank; a jump from fixed-bank code into banked code
+  counts as the routine's exit, since that code's RTS returns to the
+  routine's caller with its own bank still mapped). Idle loops are left out
+  of the check, as they see whatever bank the NMI left. It is first worked out without the trace
   data and checked against it, and only trusted if nothing disagrees. Calls
   and table entries that always run under one bank get that bank; ones that
   run under several are marked for a run-time choice in the translated code.

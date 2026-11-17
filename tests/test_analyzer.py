@@ -61,6 +61,11 @@ class AnalyzerTest(unittest.TestCase):
         self.assertEqual(an.bank_choice, {loc(self.lb, "h2x"): [1, 2]})
         self.assertEqual(an.site_banks[loc(self.lb, "h2x")], [("b1", 0x8200), ("b2", 0x8200)])
 
+    def test_bank_after_tail_jump_into_banked_code(self):
+        an = self.an
+        self.assertEqual(an.bank_states[loc(self.lb, "after_h3")], {1})
+        self.assertEqual(self.trace["mapped"][f"b3:{self.lb['after_h3']:04X}"], ["b1"])
+
     def test_tracer_records_mapped_bank(self):
         mapped = self.trace["mapped"]
         self.assertEqual(mapped[f"b3:{self.lb['call_b1']:04X}"], ["b1"])
@@ -69,7 +74,9 @@ class AnalyzerTest(unittest.TestCase):
     def test_bank_inference(self):
         self.assertEqual(self.an.switch_routines, {loc(self.lb, "mmc1_prg")})
         self.assertEqual(self.an.bank_check[:2], (2, 0))  # both traced calls agree
-        self.assertEqual(self.an.inferred, [(loc(self.lb, "jt0_call"), ("b2", 0x8000))])
+        self.assertEqual(sorted(self.an.inferred),
+                         sorted([(loc(self.lb, "jt0_call"), ("b2", 0x8000)),
+                                 (loc(self.lb, "h3_jmp"), ("b1", 0x82F0))]))
 
     def test_functions(self):
         f = self.an.functions
@@ -77,7 +84,7 @@ class AnalyzerTest(unittest.TestCase):
             self.assertIn(loc(self.lb, name), f, name)
         self.assertIn(("b1", 0x8000), f)
         self.assertIn(("ram", 0x0300), f)
-        self.assertEqual(len(self.an.callers[loc(self.lb, "mmc1_prg")]), 3)  # incl. the untaken path
+        self.assertEqual(len(self.an.callers[loc(self.lb, "mmc1_prg")]), 4)  # incl. the untaken path
 
     def test_flag_liveness(self):
         lo = self.an.live_out

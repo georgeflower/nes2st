@@ -68,6 +68,10 @@ def build_rom():
     op("LDA", "imm", 0x18); op("STA", "abs", 0x2001)
     op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
     op("JSR", "abs", "do_tab2")
+    # helper3 switches to bank 1 and jumps into banked code; that code's RTS
+    # comes back here with bank 1 mapped
+    op("JSR", "abs", "helper3")
+    L("after_h3"); op("JSR", "abs", 0x82F0)
     L("vbw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vbw")
     L("main")
     L("s0clear"); op("BIT", "abs", 0x2002); op("BVS", "rel", "s0clear")
@@ -85,6 +89,8 @@ def build_rom():
     a.word("t2a", "t2b", 0x8000, 0x8123)
     L("t2a"); op("RTS")
     L("t2b"); op("RTS")
+    L("helper3"); op("LDA", "imm", 1); op("JSR", "abs", "mmc1_prg")
+    L("h3_jmp"); op("JMP", "abs", 0x82F0)
     L("readptr"); op("LDA", "indy", 0x20); op("RTS")
 
     L("mmc1_prg")
