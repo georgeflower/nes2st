@@ -60,6 +60,10 @@ def main(argv=None):
     ap.add_argument("-q", "--quiet", action="store_true")
     args = ap.parse_args(argv)
     log = Log(quiet=args.quiet, verbose=args.verbose)
+    # check the files first: building the translation takes a while
+    for p in [args.rom] + args.traces + ([args.input] if args.input else []):
+        if not os.path.exists(p):
+            ap.exit(2, f"File not found: {p}\n")
     with open(args.rom, "rb") as f:
         rom = f.read()
     trace = load_traces(args.traces, log)
