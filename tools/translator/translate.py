@@ -157,7 +157,7 @@ class Translator:
             return None
         if addr < 0xC000:
             return f"{h16(addr - 0x8000)}(a3)"
-        return f"prg+{h16(self.prg_off(addr))}"
+        return f"prg+${self.prg_off(addr):X}"
 
     def _indexed_base(self, base, write):
         """lea/indexed form for base+X/Y when every possible address is in
@@ -175,7 +175,7 @@ class Translator:
         if 0x8000 <= base and top < 0xC000:
             return [f"lea {h16(base - 0x8000)}(a3),a0"], "0(a0,%.w)"
         if 0xC000 <= base and top <= 0xFFFF:
-            return [f"lea prg+{h16(self.prg_off(base))},a0"], "0(a0,%.w)"
+            return [f"lea prg+${self.prg_off(base):X},a0"], "0(a0,%.w)"
         return None
 
     def _ptr_to_d7(self, ins):

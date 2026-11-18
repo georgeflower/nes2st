@@ -194,7 +194,38 @@ def long_nmi_rom():
     return ines([bytes(code)], mapper=0)
 
 
+def big_mmc1_rom():
+    """8 x 16 KB MMC1: the fixed bank (7) starts at offset $1C000 in PRG, so
+    reads of fixed-bank data need more than 16 bits of offset."""
+    a = Asm(0xC000)
+    L, op = a.label, a.op
+    L("reset")
+    op("SEI"); op("LDX", "imm", 0xFF); op("TXS")
+    op("LDA", "abs", "table"); op("STA", "zp", 0x10)
+    op("LDX", "imm", 3)
+    L("copy"); op("LDA", "absx", "table"); op("STA", "zpx", 0x20)
+    op("DEX"); op("BPL", "rel", "copy")
+    L("vw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vw")
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    L("idle"); op("JMP", "abs", "idle")
+    L("nmi"); op("INC", "zp", 0x11); op("RTI")
+    L("table"); a.byte(0x5A, 0x6B, 0x7C, 0x8D)
+    code = bytearray(a.assemble())
+    code += bytes(0x4000 - len(code))
+    n, r = a.labels["nmi"], a.labels["reset"]
+    code[0x3FFA:0x4000] = bytes((n & 0xFF, n >> 8, r & 0xFF, r >> 8, n & 0xFF, n >> 8))
+    # the same address in the other banks holds different bytes
+    other = bytearray(range(256)) * 64
+    return ines([bytes(other)] * 7 + [bytes(code)], mapper=1)
+
+
 class TranslatorTest(unittest.TestCase):
+    def test_fixed_bank_data_past_64k(self):
+        rom = big_mmc1_rom()
+        res = run(rom, trace_of(rom, 4), 3, lambda f: 0)
+        self.assertIsNone(res.error)
+        self.assertTrue(res.ok, "\n".join(res.lines))
+
     def test_long_nmi_buttons(self):
         rom = long_nmi_rom()
         res = run(rom, trace_of(rom, 4), 6, lambda f: (f * 37) & 0xFF)
