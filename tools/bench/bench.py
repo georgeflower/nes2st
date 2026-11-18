@@ -101,14 +101,16 @@ class Reference:
         cpu.write = write
 
     def _on_int(self, kind, from_pc, target):
-        self._int.append(kind)
+        # the frame the interrupt started in: a long NMI can end a frame or
+        # two later, but it read the controller near its start
+        self._int.append((kind, self.nes.frame))
 
     def _on_instr(self, pc, opcode, mn, mode, ea, sp_before):
         if mn == "RTI" and self._int:
-            kind = self._int.pop()
+            kind, start = self._int.pop()
             if kind == "nmi":
                 b = self.nes.bus
-                self.snaps.append((self.nes.frame, bytes(b.ram), bytes(b.wram),
+                self.snaps.append((start, bytes(b.ram), bytes(b.wram),
                                    dict(self.writer)))
 
     def run_frame(self, buttons):

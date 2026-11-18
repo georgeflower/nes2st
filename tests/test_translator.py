@@ -157,7 +157,44 @@ def fuzz_rom(seed, n_ops=180):
     return ines([bytes(code)], mapper=0)
 
 
+def long_nmi_rom():
+    """An NMI that reads the controller, then runs for more than a frame
+    (with the NMI switched off meanwhile), like Zelda's while loading."""
+    a = Asm(0xC000)
+    L, op = a.label, a.op
+    L("reset")
+    op("SEI"); op("LDX", "imm", 0xFF); op("TXS")
+    L("vw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vw")
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    L("idle"); op("JMP", "abs", "idle")
+    L("nmi")
+    op("LDA", "imm", 0); op("STA", "abs", 0x2000)
+    op("LDA", "imm", 1); op("STA", "abs", 0x4016)
+    op("LDA", "imm", 0); op("STA", "abs", 0x4016)
+    op("LDX", "imm", 8)
+    L("rd"); op("LDA", "abs", 0x4016); op("LSR", "acc"); op("ROL", "zp", 0x10)
+    op("DEX"); op("BNE", "rel", "rd")
+    op("INC", "zp", 0x11)
+    op("LDY", "imm", 20)
+    L("outer"); op("LDX", "imm", 0)
+    L("inner"); op("DEX"); op("BNE", "rel", "inner")
+    op("DEY"); op("BNE", "rel", "outer")
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    op("RTI")
+    code = bytearray(a.assemble())
+    code += bytes(0x4000 - len(code))
+    n, r = a.labels["nmi"], a.labels["reset"]
+    code[0x3FFA:0x4000] = bytes((n & 0xFF, n >> 8, r & 0xFF, r >> 8, n & 0xFF, n >> 8))
+    return ines([bytes(code)], mapper=0)
+
+
 class TranslatorTest(unittest.TestCase):
+    def test_long_nmi_reads_buttons_of_its_start_frame(self):
+        rom = long_nmi_rom()
+        res = run(rom, trace_of(rom, 4), 6, lambda f: (f * 37) & 0xFF)
+        self.assertIsNone(res.error)
+        self.assertTrue(res.ok, "\n".join(res.lines))
+
     def test_test_rom(self):
         rom, _ = build_rom()
         res = run(rom, trace_of(rom), 8, lambda f: 0)

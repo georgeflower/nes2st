@@ -174,6 +174,9 @@ code with the same buttons, and RAM is compared after every NMI.
 - Hooks are `rts` stubs in high memory caught by a Unicorn code hook and
   handled in Python: the PPU, controllers and mapper of a second tracer NES
   stand in for the hardware. Mapper writes move a3.
+- The 68000 side gets the buttons of the frame each 6502 NMI started in. A
+  long NMI (Zelda while loading) can end a frame or two later, but it reads
+  the controller near its start.
 - Stack-page bytes last written by a JSR or an interrupt on the 6502 are not
   compared (the 68000 keeps return addresses on its own stack).
 - Both sides log the last writer of every RAM byte, so a difference names
