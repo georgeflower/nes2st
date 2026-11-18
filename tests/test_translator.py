@@ -158,8 +158,9 @@ def fuzz_rom(seed, n_ops=180):
 
 
 def long_nmi_rom():
-    """An NMI that reads the controller, then runs for more than a frame
-    (with the NMI switched off meanwhile), like Zelda's while loading."""
+    """An NMI that runs past the end of the frame (with the NMI switched off
+    meanwhile) and reads the controller after the frame ended, like
+    Zelda's while loading."""
     a = Asm(0xC000)
     L, op = a.label, a.op
     L("reset")
@@ -169,13 +170,18 @@ def long_nmi_rom():
     L("idle"); op("JMP", "abs", "idle")
     L("nmi")
     op("LDA", "imm", 0); op("STA", "abs", 0x2000)
+    # work before the controller read: it lands in the next frame
+    op("LDY", "imm", 8)
+    L("pre_o"); op("LDX", "imm", 0)
+    L("pre_i"); op("DEX"); op("BNE", "rel", "pre_i")
+    op("DEY"); op("BNE", "rel", "pre_o")
     op("LDA", "imm", 1); op("STA", "abs", 0x4016)
     op("LDA", "imm", 0); op("STA", "abs", 0x4016)
     op("LDX", "imm", 8)
     L("rd"); op("LDA", "abs", 0x4016); op("LSR", "acc"); op("ROL", "zp", 0x10)
     op("DEX"); op("BNE", "rel", "rd")
     op("INC", "zp", 0x11)
-    op("LDY", "imm", 20)
+    op("LDY", "imm", 10)
     L("outer"); op("LDX", "imm", 0)
     L("inner"); op("DEX"); op("BNE", "rel", "inner")
     op("DEY"); op("BNE", "rel", "outer")
@@ -189,7 +195,7 @@ def long_nmi_rom():
 
 
 class TranslatorTest(unittest.TestCase):
-    def test_long_nmi_reads_buttons_of_its_start_frame(self):
+    def test_long_nmi_buttons(self):
         rom = long_nmi_rom()
         res = run(rom, trace_of(rom, 4), 6, lambda f: (f * 37) & 0xFF)
         self.assertIsNone(res.error)

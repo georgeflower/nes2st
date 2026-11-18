@@ -74,6 +74,7 @@ class Reference:
         self.nes = NES(rom, region=region)
         n = self.nes
         self.snaps = []          # (frame, ram, wram, writers)
+        self.pad_log = []        # pad state at each $4016 write
         self.writer = {}         # address -> (pc, bank at $8000, kind)
         self._int = []
         self._in_int = False
@@ -92,6 +93,11 @@ class Reference:
         orig_write = bus.write
 
         def write(addr, value):
+            if addr == 0x4016:
+                # the buttons the controller latches; replayed on the 68000
+                # side in the same order, so it reads the same buttons even
+                # when the 6502 read them in a later frame than expected
+                self.pad_log.append(bus.pad_state)
             if addr < 0x2000 or 0x6000 <= addr < 0x8000:
                 key = addr & 0x7FF if addr < 0x2000 else addr
                 kind = "int" if self._in_int else None
@@ -154,6 +160,7 @@ class Translated:
         self.error = None
         self.stop = None
         self.in_nmi = False
+        self.pad_log, self.pad_i = [], 0
         self.phase = "render"   # "render" until the NMI, then "vblank"
         self.writer = {}
         uc = Uc(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN)
@@ -266,6 +273,9 @@ class Translated:
                 for i in range(256):
                     ppu.oam[(ppu.oam_addr + i) & 0xFF] = self.read6502(src + i)
             else:
+                if a0 == 0x4016 and self.pad_i < len(self.pad_log):
+                    io.bus.pad_state = self.pad_log[self.pad_i]
+                    self.pad_i += 1
                 io.bus.rmw_second_write = name == "io_write_rmw2"
                 io.bus.write(a0, v)
                 io.bus.rmw_second_write = False
@@ -436,6 +446,7 @@ def run(rom, trace, nmis, buttons, region="pal", log=None, built=None):
     if len(ref.snaps) < nmis:
         log.info(f"The 6502 side only ran {len(ref.snaps)} NMIs in {f} frames")
     t = Translated(rom, an, tr, code, syms, region)
+    t.pad_log = ref.pad_log
     log.info("Running the translated code")
     prog = log.progress(len(ref.snaps), "NMI")
     try:
