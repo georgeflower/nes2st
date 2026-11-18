@@ -28,8 +28,9 @@ Steps 1 and 2 are done, step 3 is working on test programs:
 - the **test bench** runs that 68000 code on the PC (Unicorn) next to the
   tracer's own 6502 and compares NES RAM after every NMI.
 
-The test ROM and random instruction sequences match byte for byte. Next is
-checking Zelda on the bench. Nothing draws yet: the PPU backend comes after.
+The test ROM and random instruction sequences match byte for byte, and so
+does Zelda: 3000 frames each with three different random-button runs, from
+the title screen into play. Nothing draws yet: the PPU backend comes after.
 
 ## Tracer
 
