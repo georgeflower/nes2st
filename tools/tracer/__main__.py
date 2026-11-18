@@ -1,12 +1,16 @@
 """nes2st tracer.
 
-  python -m tools.tracer run  GAME.nes --frames 3000 [--input play.txt] [--mash SEED]
+  python -m tools.tracer run  GAME.nes --frames 3000 [--input play.txt|run.fm2] [--mash SEED]
                               [--region pal|ntsc] [--out trace.json] [--merge-into old.json]
   python -m tools.tracer merge a.json b.json ... --out all.json
   python -m tools.tracer stats trace.json
 
 Progress is shown while it runs; -v adds more detail, -q turns it off.
 Ctrl+C stops a run early and still saves what was traced.
+
+--input also takes an FCEUX movie (.fm2, text form, recorded from power-on).
+--input-offset N moves the input N frames later (negative: earlier), for
+when a movie's frames do not line up with the tracer's.
 
 Input script: one line per change, "<frame> <buttons>", buttons separated by
 '+' or spaces, '-' for none. The buttons are held until the next line.
@@ -24,6 +28,7 @@ import random
 import sys
 
 from .cpu6502 import IllegalOpcode
+from .movie import load_movie, MovieError
 from .nes import BUTTONS, NES
 from .trace import Tracer, merge
 from ..progress import Log
@@ -59,6 +64,31 @@ def parse_input(path):
     return events
 
 
+def load_input(path, offset=0, region="pal", log=None):
+    """Button changes from an input script or an .fm2 movie, as a sorted
+    list of (frame, buttons)."""
+    if path.lower().endswith(".fm2"):
+        try:
+            movie = load_movie(path)
+        except MovieError as e:
+            sys.exit(str(e))
+        if log:
+            rom = movie.header.get("romFilename", "?")
+            log.info(f"Movie {os.path.basename(path)}: {len(movie.frames)} frames, "
+                     f"recorded on {'PAL' if movie.pal else 'NTSC'} with ROM '{rom}'")
+            if movie.pal != (region == "pal"):
+                log.info(f"Note: the movie was recorded on "
+                         f"{'PAL' if movie.pal else 'NTSC'} but this runs "
+                         f"{region.upper()}; it will probably go out of step")
+            for note in movie.notes:
+                log.info(f"Note: {note}")
+        return movie.events(offset), len(movie.frames)
+    events = parse_input(path)
+    if offset:
+        events = sorted((max(0, f + offset), m) for f, m in events)
+    return events, None
+
+
 def mash_input(seed):
     """Random button presses held for a few frames each. Crude, but it gets
     past title screens and wanders around, which is often enough for a first
@@ -84,15 +114,20 @@ def cmd_run(args):
              f"SHA-1 {cart.sha1[:12]}")
     tracer = Tracer(nes)
     if args.input:
-        script = parse_input(args.input)
+        script, length = load_input(args.input, args.input_offset, args.region, log)
         events = iter(script)
         log.info(f"Input: {len(script)} changes from {args.input}")
+        if args.frames is None and length:
+            args.frames = length + 60
+            log.info(f"Running to the end of the movie: {args.frames} frames")
     elif args.mash is not None:
         events = mash_input(args.mash)
         log.info(f"Input: random buttons (seed {args.mash})")
     else:
         events = iter([])
         log.info("Input: none (no buttons pressed)")
+    if args.frames is None:
+        args.frames = 600
     log.info(f"Running {args.frames} frames ({args.region.upper()}, "
              f"{args.frames / (50 if args.region == 'pal' else 60):.0f} s of game time). "
              f"Ctrl+C stops early and still saves the trace.")
@@ -187,9 +222,12 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("rom")
-    r.add_argument("--frames", type=int, default=600)
+    r.add_argument("--frames", type=int, default=None,
+                   help="frames to run (default 600, or the movie's length)")
     r.add_argument("--region", choices=["pal", "ntsc"], default="pal")
-    r.add_argument("--input")
+    r.add_argument("--input", help="input script or .fm2 movie")
+    r.add_argument("--input-offset", type=int, default=0, metavar="N",
+                   help="move the input N frames later (negative: earlier)")
     r.add_argument("--mash", type=int, metavar="SEED")
     r.add_argument("--out")
     r.add_argument("--merge-into")

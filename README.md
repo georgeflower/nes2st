@@ -45,6 +45,7 @@ python -m tools.tracer stats trace.json
 
 - `--input` takes a button script: one line per change, `<frame> <buttons>`,
   buttons joined with `+`, `-` for none. Buttons are held until the next line.
+  It also takes an FCEUX movie (`.fm2`): see "Recording play" below.
 - `--mash SEED` presses random buttons instead. Crude, but it gets through
   title screens.
 - `--region` is `pal` (default) or `ntsc`.
@@ -57,6 +58,28 @@ python -m tools.tracer stats trace.json
 - It also records which bank is mapped at $8000 each time fixed-bank code
   makes a JSR or JMP. Traces made before this still work, but re-tracing gives
   the analyzer more to check against.
+
+### Recording play
+
+Random buttons only reach the first few screens. To cover the whole game,
+record yourself playing it in FCEUX and use the movie as input:
+
+1. In FCEUX, load the same ROM file and set the region to match it
+   (NES > Emulation Speed is not needed; Config > Region > PAL for a PAL ROM).
+2. File > Movie > Record Movie, "Record from: Power-On", save as e.g.
+   `play1.fm2`. Play, then File > Movie > Stop Movie.
+3. Trace with it, and use the same movie on the bench:
+
+```
+python -m tools.tracer run GAME.nes --input play1.fm2 --out p1.json
+python -m tools.bench GAME.nes p1.json --input play1.fm2 --nmis 20000
+```
+
+Without `--frames`, the tracer runs to the end of the movie. Only player 1 is
+used; movies that start from a savestate, binary movies and resets inside the
+movie are not supported (the tool says so). The tracer and FCEUX may not count
+frames from the same point, so a movie can drift out of step with the game;
+`--input-offset 1` (or `-1`) moves the input a frame later (or earlier).
 
 Supported mappers so far: NROM (0), MMC1 (1), UxROM (2), CNROM (3), AxROM (7).
 

@@ -1,7 +1,7 @@
 """nes2st test bench.
 
   python -m tools.bench GAME.nes trace.json [more.json ...] --nmis 600
-                        [--input play.txt | --mash SEED] [--asm out/game.s]
+                        [--input play.txt|run.fm2 | --mash SEED] [--asm out/game.s]
 
 Translates the game, runs the 68000 code in Unicorn and the 6502 code in
 the tracer's NES with the same buttons, and compares NES RAM and cartridge
@@ -15,15 +15,15 @@ import os
 import sys
 
 from tools.progress import Log
-from tools.tracer.__main__ import parse_input, mash_input, buttons_str
+from tools.tracer.__main__ import load_input, mash_input
 from tools.translator.__main__ import load_traces
 
 from .bench import build, run, BenchError
 
 
-def button_fn(args):
+def button_fn(args, log):
     if args.input:
-        events = parse_input(args.input)
+        events, _ = load_input(args.input, args.input_offset, args.region, log)
     elif args.mash is not None:
         events, gen = [], mash_input(args.mash)
         for _ in range(100000):
@@ -52,7 +52,9 @@ def main(argv=None):
     ap.add_argument("rom")
     ap.add_argument("traces", nargs="+")
     ap.add_argument("--nmis", type=int, default=300, help="how many NMIs (frames) to compare")
-    ap.add_argument("--input")
+    ap.add_argument("--input", help="input script or .fm2 movie")
+    ap.add_argument("--input-offset", type=int, default=0, metavar="N",
+                    help="move the input N frames later (negative: earlier)")
     ap.add_argument("--mash", type=int, metavar="SEED")
     ap.add_argument("--region", choices=["pal", "ntsc"], default="pal")
     ap.add_argument("--asm", help="also write the translated source here")
@@ -75,7 +77,7 @@ def main(argv=None):
         with open(args.asm, "w", encoding="utf-8") as f:
             f.write(built[1].source)
         log.info(f"Wrote {args.asm}")
-    res = run(rom, trace, args.nmis, button_fn(args), region=args.region, log=log, built=built)
+    res = run(rom, trace, args.nmis, button_fn(args, log), region=args.region, log=log, built=built)
     for w in res.warnings[:20]:
         print(f"translator: {w}")
     if res.ok:
