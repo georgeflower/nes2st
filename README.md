@@ -16,15 +16,20 @@ See [PLAN.md](PLAN.md) for the full design and what is left.
 
 ## Status
 
-Steps 1 and 2 are done:
+Steps 1 and 2 are done, step 3 is working on test programs:
 
 - the **tracer** runs a NES ROM headless and records which code really runs,
   where indirect jumps and jump tables go, bank switches, stack tricks, I/O
   accesses and more;
 - the **analyzer** turns the ROM plus traces into a code map and a report of
-  everything the translator will need help with.
+  everything the translator will need help with;
+- the **translator** turns the code map into 68000 assembly (vasm syntax),
+  with a small runtime: dispatch table, general memory access, PHP/PLP;
+- the **test bench** runs that 68000 code on the PC (Unicorn) next to the
+  tracer's own 6502 and compares NES RAM after every NMI.
 
-Nothing is translated yet.
+The test ROM and random instruction sequences match byte for byte. Next is
+checking Zelda on the bench. Nothing draws yet: the PPU backend comes after.
 
 ## Tracer
 
@@ -84,6 +89,50 @@ Writes three files to `out/`:
 - `hints.toml`: a draft of the hints section of the game config, to check and
   copy over.
 
+## Translator
+
+```
+python -m tools.translator GAME.nes trace.json [more.json ...] --out out/game.s
+```
+
+Every 6502 instruction becomes a few 68000 instructions under a label named
+after it (`b3_C012`), so a 68000 address always leads back to the 6502 code.
+Flags are only worked out where the analyzer says they are read; when only
+the next branch reads one, the branch uses the 68000 flags directly.
+Reads and writes of the PPU, APU, controllers and mapper become calls to hook
+routines (`io_read`, `io_write`), which the program that includes the file
+supplies: the bench for now, the ST runtime later. Busy-waits on vblank and
+sprite 0, and idle loops, become calls to wait hooks.
+
+Calls and jumps whose target depends on the bank mapped at run time, `JMP ()`
+and RTS used as a jump go through a dispatch table. Return addresses live on
+the 68000 stack, except for JSRs whose return address the callee reads (jump
+tables after a JSR); those push it on the NES stack as the 6502 does.
+
+The output is also assembled once with a small built-in 68000 assembler
+(`tools/m68k/asm.py`) as a check; it covers the subset the translator writes.
+
+## Test bench
+
+```
+python -m tools.bench GAME.nes trace.json --nmis 600 --input play.txt
+```
+
+Translates the game, then runs the 68000 code in Unicorn (a 68000 emulator)
+and the 6502 code in the tracer's NES with the same buttons. The main code
+runs until it waits (idle loop, vblank or sprite 0 wait), then the NMI
+handler runs. After each NMI, NES RAM and cartridge RAM are compared. At the
+first difference it prints each differing byte with the 6502 instruction that
+last wrote it on both sides:
+
+```
+NES RAM differs after NMI 212 (6502 frame 214); 2 byte(s):
+  $0412: 6502 $05 (last written by b5:9A10 ADC $0F), 68000 $06 (last written by b5:9A10)
+```
+
+It also stops with a clear message when the 68000 side reaches code that was
+not translated or has no dispatch entry. The bench needs `pip install unicorn`.
+
 ## On Windows (PowerShell)
 
 Run from the repo folder, with paths as usual:
@@ -91,6 +140,7 @@ Run from the repo folder, with paths as usual:
 ```
 python -m tools.tracer run .\zelda.nes --frames 3000 --input .\play.txt --out z1.json
 python -m tools.analyzer .\zelda.nes z1.json --out-dir out
+python -m tools.bench .\zelda.nes z1.json --nmis 600 --input .\play.txt
 ```
 
 Button scripts made with `echo ... > play.txt` in Windows PowerShell are
@@ -105,7 +155,9 @@ python -m unittest discover -s tests -t .
 ```
 
 `test_tracer` and `test_analyzer` build a small MMC1 test ROM in Python and
-check that every pattern is picked up. Two more tests run freely available
+check that every pattern is picked up. `test_translator` runs that ROM, and
+programs of random instructions with branches on every flag, through the
+bench. `test_m68k_asm` checks the built-in assembler against Capstone. Two more tests run freely available
 test programs if they have been downloaded (commands at the top of each file):
 `test_cpu_dormann` (Klaus Dormann's 6502 functional test) and `test_blargg`
 (blargg's `official_only.nes`, a real 256 KB MMC1 program that the tracer

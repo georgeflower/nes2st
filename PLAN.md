@@ -100,44 +100,95 @@ random input, and later the play-through bot.
 
 Still to add: importing Mesen/FCEUX code-data logger (CDL) files as coverage.
 
-## 3. Translator: 6502 to 68000
+## 3. Translator: 6502 to 68000 (working on test programs)
 
-Register layout:
+`tools/translator`, with the runtime in `runtime.py`. Register layout:
 
 ```
-d0 = A    d1 = X    d2 = Y        (bytes, upper bits kept clear so they
-                                   work as word indexes)
-a5 = NES RAM ($0000-$07FF)
-a4 = cartridge RAM ($6000-$7FFF)
-a6 = PPU/APU shadow state
-68000 X flag = 6502 carry (move/and/or/eor leave it alone; ADC becomes addx)
+d0 = A    d1 = X    d2 = Y   bytes, upper 24 bits always clear so they work
+                             as word indexes (no moveq with values >= $80)
+d3 = V    nonzero = set
+d4 = N/Z  low byte zero <=> Z; N in bit 15 (ext.w), so BIT can set N and Z
+          from different values
+d5 = C    $00 or a value with bit 7 set (add.b d5,d5 copies it to X)
+d6 = S    6502 stack pointer (byte)
+d7, a0, a1 = scratch
+a2 = NES stack page   a3 = PRG bank at $8000   a4 = cartridge RAM
+a5 = NES RAM          a6 = runtime variables (bank number, I/D flags)
 ```
 
-Examples:
+Examples of the output:
 
 ```
 LDA $10        →  move.b  $10(a5),d0          ; N and Z come free
-LDA $0300,X    →  lea     $300(a5),a0
-                  move.b  (a0,d1.w),d0        ; d8(An,Dn) only reaches ±127
-INX            →  addq.b  #1,d1
-STA $2007      →  bsr     ppu_data_w          ; I/O addresses become hook calls
-JSR sub        →  bsr     b7_E5A2             ; when the call is clean
-JMP ($0000)    →  bsr     jmp_indirect        ; through the dispatch table
+LDA $0300,X    →  lea     $0300(a5),a0
+                  move.b  0(a0,d1.w),d0       ; d8(An,Dn) only reaches ±127
+ADC #$01       →  moveq   #$01,d7
+                  add.b   d5,d5               ; carry into X
+                  addx.b  d7,d0
+                  scs     d5                  ; only if C is read later
+CMP #$03       →  cmp.b   #$03,d0             ; when only the next branch
+BNE $C052      →  bne.w   b3_C052             ; reads the flags
+STA $2007      →  movea.w #$2007,a0
+                  move.b  d0,d7
+                  jsr     io_write
+JSR sub        →  subq.b  #2,d6               ; S moves as on the 6502
+                  jsr     b7_E5A2
+JMP ($0002)    →  word at $0002 into d7, jmp dispatch
 ```
 
-- CMP and SBC carry means "no borrow" on the 6502, the opposite of the 68000.
-  A fix-up goes in only where the flag is read.
-- V is computed only where BVS/BVC follows.
-- No decimal mode on the NES CPU, nothing to do.
-- `(zp),Y` builds a little-endian pointer from two byte reads. If the trace
-  shows it always lands in RAM (or always ROM), it reads directly; otherwise
-  it goes through `mem_read`.
-- Each bank is translated separately, labels named `b3_8A40`.
+- Flags are produced only where the analyzer's liveness says they are read.
+  When only the branch right after reads a flag (and nothing jumps to the
+  branch), the branch tests the 68000 condition codes and the flag is not
+  stored. CMP/SBC carry is "no borrow" on the 6502: scc instead of scs.
+- Memory: RAM, cartridge RAM and ROM are read directly when the address is
+  fixed or the indexed range stays in one region. `(zp),Y` and `(zp,X)` read
+  directly when the traces show the instruction only ever touched RAM (or
+  cartridge RAM); otherwise `mem_read`/`mem_write` sort it out at run time.
+  I/O and mapper addresses go to `io_read`/`io_write`. Read-modify-write on
+  a mapper register writes the old value first, as the 6502 does (MMC1
+  reset tricks rely on it).
+- Calls: JSR keeps S in step (`subq.b #2,d6`, RTS adds it back) but the
+  return address lives on the 68000 stack. JSRs whose return address the
+  callee pulls (jump tables after the JSR, inline data) push it on the NES
+  stack for real and jump. RTS used as a jump pulls the address and goes
+  through the dispatch table.
+- Calls and jumps into $8000-$BFFF whose bank depends on the caller go
+  through the dispatch table, keyed by (bank mapped now, address).
+- Busy-waits become hook calls: vblank wait, sprite 0 wait (set or clear),
+  idle loops (JMP to itself, or waiting for a RAM flag the NMI changes).
+- Not supported yet: 32 KB PRG switching (so not blargg's ROM), RTI used as
+  a jump, RTS used both as a return and a jump (both are reported), and a
+  fallback interpreter for dispatch misses (the bench stops with the address
+  instead).
+
+## 3b. Test bench (working on test programs)
+
+`tools/bench`: Unicorn runs the 68000 code, the tracer's NES runs the 6502
+code with the same buttons, and RAM is compared after every NMI.
+
+- The 68000 main code runs until a wait hook; then a frame passes and the NMI
+  handler runs (if enabled). Sprite 0 waits follow where the frame is
+  (before or after the NMI), so they only cost an NMI when the 6502 would
+  also have passed one.
+- Hooks are `rts` stubs in high memory caught by a Unicorn code hook and
+  handled in Python: the PPU, controllers and mapper of a second tracer NES
+  stand in for the hardware. Mapper writes move a3.
+- Stack-page bytes last written by a JSR or an interrupt on the 6502 are not
+  compared (the 68000 keeps return addresses on its own stack).
+- Both sides log the last writer of every RAM byte, so a difference names
+  the 6502 instruction on each side.
+- Unicorn 2 aborts on the first instruction that reads the old flags (addx,
+  btst) until SR has been written once; the bench writes SR at start.
+
+The built-in assembler (`tools/m68k/asm.py`) is used because building vasm
+was not possible in the build environment; the output is vasm-compatible.
 
 ## 4. Runtime
 
-- Dispatch table from (bank, 6502 address) to translated code, for indirect
-  jumps. A miss falls back to a small 6502 interpreter that logs the address
+- Done: dispatch (binary search over a sorted table), `mem_read`,
+  `mem_write`, `zp_ptr`, `php_get`, `plp_set`.
+- To do: a miss falls back to a small 6502 interpreter that logs the address
   so the next build translates it.
 - Mapper registers (MMC1's serial writes) update the current bank.
 - NMI runs from the ST VBL. PAL NES is 50 Hz like a PAL ST, so the pace
@@ -204,8 +255,9 @@ straight into the "replace" back end.
 
 1. ~~Tracer~~ done.
 2. ~~Analyzer~~ done.
-3. Translate the fixed bank, run it on the PC under a 68000 emulator
-   (Musashi) and compare RAM after every frame with the tracer's own 6502.
+3. Translate, run it on the PC under a 68000 emulator (Unicorn) and compare
+   RAM after every frame with the tracer's own 6502. Working on the test ROM
+   and random instruction tests; Zelda next.
 4. All banks, interpreter fallback, MMC1. Game logic matches frame for frame.
 5. Generic PPU back end on Hatari: title screen and overworld, slowly.
 6. Replace back end with the native Zelda routines: full speed on a real

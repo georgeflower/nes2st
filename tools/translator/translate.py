@@ -1,0 +1,760 @@
+"""6502 -> 68000 translation, driven by the analyzer's code map.
+
+Each 6502 instruction becomes a few 68000 instructions under a label named
+after its location ("b3_C012"), so branches and jumps map one to one and a
+68000 address can be traced back to the 6502 instruction it came from.
+Register use is described in runtime.py.
+
+Flags are produced only where the analyzer found them needed. When a flag
+is used only by the branch right after the instruction that sets it, the
+branch tests the 68000 condition codes directly and the flag is not stored.
+"""
+
+from collections import defaultdict
+
+from tools.analyzer.analyze import (DEFS, USES, BRANCHES, FN, FZ, FC, FV, ALL,
+                                    fmt_loc, label as loc_label, parse_loc)
+from tools.tracer.cpu6502 import (IMP, ACC, IMM, ZP, ZPX, ZPY, ABS, ABSX, ABSY,
+                                  IND, INDX, INDY, REL)
+
+from .runtime import runtime_source, HOOKS, VAR_BANK, VAR_IFLAGS, KEY_RAM, KEY_WRAM
+
+NZ = FN | FZ
+REG = {"A": "d0", "X": "d1", "Y": "d2"}
+# 6502 flag -> (68000 condition true when the flag is set, after a register test)
+REG_TEST = {FZ: ("tst.b d4", "eq"), FN: ("tst.w d4", "mi"),
+            FC: ("tst.b d5", "ne"), FV: ("tst.b d3", "ne")}
+BRANCH = {"BEQ": (FZ, True), "BNE": (FZ, False), "BMI": (FN, True), "BPL": (FN, False),
+          "BCS": (FC, True), "BCC": (FC, False), "BVS": (FV, True), "BVC": (FV, False)}
+INVERT = {"eq": "ne", "ne": "eq", "mi": "pl", "pl": "mi", "cs": "cc", "cc": "cs",
+          "vs": "vc", "vc": "vs"}
+CCR_NZ = {FN: "mi", FZ: "eq"}
+
+
+class TranslateError(Exception):
+    pass
+
+
+def h8(v):
+    return f"${v & 0xFF:02X}"
+
+
+def h16(v):
+    return f"${v & 0xFFFF:04X}"
+
+
+class Translator:
+    def __init__(self, an, log=None):
+        self.an = an
+        self.log = log or an.log
+        if an.pair32:
+            raise TranslateError("32 KB PRG switching is not supported yet")
+        self.fixed = an.fixed[0xC000]
+        if self.fixed is None:
+            raise TranslateError("no fixed bank at $C000; mapper not supported yet")
+        self.lines = []
+        self.stored = 0
+        self.warnings = []
+        self.stubs = {}      # label -> 6502 address, for targets with no code
+        self.order = sorted(an.instrs, key=self._sort_key)
+        self.mem_regions = {parse_loc(k): set(v)
+                            for k, v in an.trace.get("mem_regions", {}).items()}
+        self._preds()
+        self._polls()
+        self._dispatch_set()
+        self.rts_trick = {parse_loc(s) for s in an.trace.get("rts_jumps", {})}
+        self.rti_trick = {parse_loc(s) for s in an.trace.get("rti_jumps", {})}
+        self.ram_changed = {parse_loc(s) for s in an.trace.get("ram_code_changed", [])}
+
+    @staticmethod
+    def _sort_key(loc):
+        r = loc[0]
+        if r.startswith("b"):
+            return (0, int(r[1:]), loc[1])
+        return (1 if r == "ram" else 2, 0, loc[1])
+
+    # -- setup -----------------------------------------------------------------
+    def _preds(self):
+        an = self.an
+        self.preds = defaultdict(set)
+        for l, ins in an.instrs.items():
+            for s in an.successors(ins):
+                self.preds[s].add(l)
+
+    def _polls(self):
+        """Busy-wait loads replaced by hook calls: loc -> hook name."""
+        an = self.an
+        self.poll_hook = {}
+        for l in an.vblank_waits:
+            self.poll_hook[l] = "hook_vblank"
+        for l in an.sprite0_polls:
+            ins = an.instrs[l]
+            nxt = an.instrs.get((l[0], l[1] + ins.length))
+            if nxt is not None and nxt.mn == "AND":
+                nxt = an.instrs.get((l[0], nxt.loc[1] + nxt.length))
+            # the loop repeats while the branch is taken
+            wait_set = nxt.mn in ("BVC", "BEQ")
+            self.poll_hook[l] = "hook_s0_set" if wait_set else "hook_s0_clear"
+        self.idle_before = set()   # loads of a RAM flag the NMI changes: yield first
+        self.idle_self = set()     # JMP/branch to itself
+        for l in an.idle_loops:
+            ins = an.instrs[l]
+            if ins.mn == "JMP" or ins.mn in BRANCHES:
+                self.idle_self.add(l)
+            else:
+                self.idle_before.add(l)
+
+    def _dispatch_set(self):
+        an = self.an
+        d = {l for l in an.entries if l in an.instrs}
+        d |= {l for l in an.functions if l in an.instrs}
+        for ents in an.jump_tables.values():
+            d |= {e for e in ents if e in an.instrs}
+        for locs in an.site_banks.values():
+            d |= {l for l in locs if l in an.instrs}
+        self.dispatch = d
+        self.jump_targets = set(d)
+
+    # -- helpers -------------------------------------------------------------
+    def o(self, line):
+        self.lines.append("    " + line)
+
+    def lbl(self, loc):
+        """Label for a code location, making a stub if there is no code."""
+        if loc is None:
+            raise TranslateError("no target")
+        name = loc_label(loc)
+        if loc not in self.an.instrs:
+            self.stubs[name] = loc[1]
+        return name
+
+    def warn(self, loc, msg):
+        self.warnings.append(f"{fmt_loc(loc)}: {msg}")
+
+    def fall_loc(self, ins):
+        l = ins.loc
+        nxt = (l[1] + ins.length) & 0xFFFF
+        if l[0].startswith("b"):
+            return self.an.resolve(l, nxt)
+        return (l[0], nxt)
+
+    def single_pred(self, loc, prev):
+        return (loc not in self.jump_targets and self.preds.get(loc) == {prev})
+
+    def prg_off(self, addr):
+        return self.fixed * 0x4000 + (addr - 0xC000)
+
+    # -- operand access ---------------------------------------------------------
+    # Every helper keeps d0-d6 and may use d7, a0, a1.
+
+    def _abs_direct(self, addr, write):
+        """68000 operand for a fixed 6502 address, or None (I/O, mapper)."""
+        if addr < 0x2000:
+            return f"{h16(addr & 0x7FF)}(a5)"
+        if 0x6000 <= addr < 0x8000:
+            return f"{h16(addr - 0x6000)}(a4)"
+        if write or addr < 0x8000:
+            return None
+        if addr < 0xC000:
+            return f"{h16(addr - 0x8000)}(a3)"
+        return f"prg+{h16(self.prg_off(addr))}"
+
+    def _indexed_base(self, base, write):
+        """lea/indexed form for base+X/Y when every possible address is in
+        one plain memory region: (setup, operand with '%' for the index)."""
+        top = base + 0xFF
+        if base < 0x2000 and (base & 0x7FF) + 0xFF < 0x800:
+            b = base & 0x7FF
+            if b < 0x80:
+                return [], f"{h8(b)}(a5,%.w)"
+            return [f"lea {h16(b)}(a5),a0"], "0(a0,%.w)"
+        if 0x6000 <= base and top < 0x8000:
+            return [f"lea {h16(base - 0x6000)}(a4),a0"], "0(a0,%.w)"
+        if write:
+            return None
+        if 0x8000 <= base and top < 0xC000:
+            return [f"lea {h16(base - 0x8000)}(a3),a0"], "0(a0,%.w)"
+        if 0xC000 <= base and top <= 0xFFFF:
+            return [f"lea prg+{h16(self.prg_off(base))},a0"], "0(a0,%.w)"
+        return None
+
+    def _ptr_to_d7(self, ins):
+        """d7.w = effective address of an (zp),Y or (zp,X) operand."""
+        zp = ins.operand
+        if ins.mode == INDY:
+            self.o(f"move.b {h8(zp + 1)}(a5),d7")
+            self.o("lsl.w #8,d7")
+            self.o(f"move.b {h8(zp)}(a5),d7")
+            self.o("add.w d2,d7")
+        else:
+            self.o("move.w d1,d7")
+            if zp:
+                self.o(f"addi.b #{h8(zp)},d7")
+            self.o("jsr zp_ptr")
+
+    def _ptr_region(self, ins):
+        """Region a pointer access always reached in the traces, if one."""
+        regs = self.mem_regions.get(ins.loc)
+        if regs and len(regs) == 1:
+            return next(iter(regs))
+        return None
+
+    def src(self, ins):
+        """Emit setup and return the 68000 source operand for the byte the
+        instruction reads ('d7' when it had to be fetched)."""
+        m, v = ins.mode, ins.operand
+        if ins.loc in self.poll_hook:
+            self.o(f"jsr {self.poll_hook[ins.loc]}")
+            return "d7"
+        if m == IMM:
+            return f"#{h8(v)}"
+        if m == ZP:
+            return f"{h8(v)}(a5)"
+        if m in (ZPX, ZPY):
+            r = "d1" if m == ZPX else "d2"
+            if v == 0:
+                return f"0(a5,{r}.w)"
+            self.o(f"move.w {r},d7")
+            self.o(f"addi.b #{h8(v)},d7")
+            return "0(a5,d7.w)"
+        if m == ABS:
+            d = self._abs_direct(v, False)
+            if d:
+                return d
+            self.o(f"movea.w #{h16(v)},a0")
+            self.o("jsr io_read")
+            return "d7"
+        if m in (ABSX, ABSY):
+            r = "d1" if m == ABSX else "d2"
+            ib = self._indexed_base(v, False)
+            if ib:
+                for s in ib[0]:
+                    self.o(s)
+                return ib[1].replace("%", r)
+            self.o(f"move.w {r},d7")
+            self.o(f"addi.w #{h16(v)},d7")
+            self.o("jsr mem_read")
+            return "d7"
+        if m in (INDX, INDY):
+            self._ptr_to_d7(ins)
+            reg = self._ptr_region(ins)
+            if reg == "ram":
+                self.o("andi.w #$07FF,d7")
+                return "0(a5,d7.w)"
+            if reg == "wram":
+                self.o("subi.w #$6000,d7")
+                return "0(a4,d7.w)"
+            self.o("jsr mem_read")
+            return "d7"
+        raise TranslateError(f"{fmt_loc(ins.loc)}: no source operand for {ins.text()}")
+
+    def dst(self, ins):
+        """Emit setup; return an operand to write the byte to, or None when
+        the value must go through a call (address left in a0 or d7)."""
+        m, v = ins.mode, ins.operand
+        if m == ZP:
+            return f"{h8(v)}(a5)"
+        if m in (ZPX, ZPY):
+            r = "d1" if m == ZPX else "d2"
+            if v == 0:
+                return f"0(a5,{r}.w)"
+            self.o(f"move.w {r},d7")
+            self.o(f"addi.b #{h8(v)},d7")
+            self.o("lea 0(a5,d7.w),a0")
+            return "(a0)"
+        if m == ABS:
+            d = self._abs_direct(v, True)
+            if d:
+                return d
+            self.o(f"movea.w #{h16(v)},a0")
+            return None  # io_write
+        if m in (ABSX, ABSY):
+            r = "d1" if m == ABSX else "d2"
+            ib = self._indexed_base(v, True)
+            if ib:
+                for s in ib[0]:
+                    self.o(s)
+                return ib[1].replace("%", r)
+            self.o(f"move.w {r},d7")
+            self.o(f"addi.w #{h16(v)},d7")
+            self.o("movea.w d7,a0")
+            return "mem"
+        if m in (INDX, INDY):
+            self._ptr_to_d7(ins)
+            reg = self._ptr_region(ins)
+            if reg == "ram":
+                self.o("andi.w #$07FF,d7")
+                self.o("lea 0(a5,d7.w),a0")
+                return "(a0)"
+            if reg == "wram":
+                self.o("subi.w #$6000,d7")
+                self.o("lea 0(a4,d7.w),a0")
+                return "(a0)"
+            self.o("movea.w d7,a0")
+            return "mem"
+        raise TranslateError(f"{fmt_loc(ins.loc)}: no destination for {ins.text()}")
+
+    def store(self, ins, reg):
+        d = self.dst(ins)
+        if d is None:
+            self.o(f"move.b {reg},d7")
+            self.o("jsr io_write")
+        elif d == "mem":
+            self.o(f"move.b {reg},d7")
+            self.o("jsr mem_write")
+        else:
+            self.o(f"move.b {reg},{d}")
+
+    def nz(self, val, F, free, ccr_ok):
+        """Store N/Z of the byte in `val` as needed. Returns the CCR state."""
+        need = F & NZ
+        if ccr_ok:
+            need &= ~free
+        self.stored |= need
+        if need & FN:
+            self.o(f"move.b {val},d4")
+            self.o("ext.w d4")
+        elif need & FZ:
+            self.o(f"move.b {val},d4")
+        if ccr_ok or need:
+            return dict(CCR_NZ)
+        return {}
+
+    # -- instructions ------------------------------------------------------------
+    def emit(self, ins, F, free):
+        """Translate one instruction. Returns the CCR state after it: a dict
+        of 6502 flag -> 68000 condition that is true when the flag is set."""
+        mn, m = ins.mn, ins.mode
+        if ins.loc in self.idle_before:
+            self.o("jsr hook_idle")
+        if mn in ("LDA", "LDX", "LDY"):
+            r = REG[mn[2]]
+            s = self.src(ins)
+            if m == IMM and ins.operand < 0x80:
+                self.o(f"moveq #{h8(ins.operand)},{r}")
+            else:
+                self.o(f"move.b {s},{r}")
+            return self.nz(r, F, free, True)
+        if mn in ("STA", "STX", "STY"):
+            self.store(ins, REG[mn[2]])
+            return {}
+        if mn in ("TAX", "TAY", "TXA", "TYA"):
+            s, d = REG[mn[1]], REG[mn[2]]
+            self.o(f"move.b {s},{d}")
+            return self.nz(d, F, free, True)
+        if mn == "TSX":
+            self.o("move.b d6,d1")
+            return self.nz("d1", F, free, True)
+        if mn == "TXS":
+            self.o("move.b d1,d6")
+            return {}
+        if mn in ("INX", "INY", "DEX", "DEY"):
+            r = REG[mn[2]]
+            self.o(f"{'addq' if mn[0] == 'I' else 'subq'}.b #1,{r}")
+            return self.nz(r, F, free, True)
+        if mn in ("AND", "ORA", "EOR"):
+            s = self.src(ins)
+            op = {"AND": "and", "ORA": "or", "EOR": "eor"}[mn]
+            if s.startswith("#"):
+                self.o(f"{op}i.b {s},d0")
+            elif mn == "EOR" and s != "d7":
+                self.o(f"move.b {s},d7")
+                self.o("eor.b d7,d0")
+            else:
+                self.o(f"{op}.b {s},d0")
+            return self.nz("d0", F, free, True)
+        if mn in ("CMP", "CPX", "CPY"):
+            r = REG[{"CMP": "A", "CPX": "X", "CPY": "Y"}[mn]]
+            s = self.src(ins)
+            store = F & ~free
+            if (store & FN) and (F & FC):
+                store |= FC  # ext.w below loses the carry
+            self.stored |= store
+            if store & NZ:
+                self.o(f"move.b {r},d4")
+                self.o(f"sub.b {s},d4")
+                if store & FC:
+                    self.o("scc d5")
+                if store & FN:
+                    self.o("ext.w d4")
+                    return dict(CCR_NZ)
+                return {FN: "mi", FZ: "eq", FC: "cc"}
+            if F:
+                self.o(f"cmp.b {s},{r}")
+                if store & FC:
+                    self.o("scc d5")
+                return {FN: "mi", FZ: "eq", FC: "cc"}
+            return {}
+        if mn in ("ADC", "SBC"):
+            s = self.src(ins)
+            if s.startswith("#"):
+                v = ins.operand
+                self.o(f"moveq #{h8(v)},d7" if v < 0x80 else f"move.b {s},d7")
+            elif s != "d7":
+                self.o(f"move.b {s},d7")
+            if mn == "ADC":
+                self.o("add.b d5,d5")
+                self.o("addx.b d7,d0")
+                ccr = {FC: "cs", FV: "vs"}
+            else:
+                self.o("subq.b #1,d5")
+                self.o("subx.b d7,d0")
+                ccr = {FC: "cc", FV: "vs"}
+            if F & NZ:
+                self.stored |= F
+                if F & FC:
+                    self.o("scc d5" if mn == "SBC" else "scs d5")
+                if F & FV:
+                    self.o("svs d3")
+                return self.nz("d0", F, 0, False)
+            self.stored |= F & ~free
+            if F & FC & ~free:
+                self.o("scc d5" if mn == "SBC" else "scs d5")
+            if F & FV & ~free:
+                self.o("svs d3")
+            return ccr
+        if mn in ("ASL", "LSR", "ROL", "ROR"):
+            op = {"ASL": "lsl", "LSR": "lsr", "ROL": "roxl", "ROR": "roxr"}[mn]
+            if m == ACC:
+                if mn in ("ROL", "ROR"):
+                    self.o("add.b d5,d5")
+                self.o(f"{op}.b #1,d0")
+                store_nz = F & NZ & ~free
+                store_c = F & FC & ~free
+                if store_nz and F & FC:
+                    store_c = FC
+                self.stored |= store_c
+                if store_c:
+                    self.o("scs d5")
+                if store_nz:
+                    return self.nz("d0", F, free, True)
+                return {FN: "mi", FZ: "eq", FC: "cs"}
+            return self._rmw(ins, F, free, op)
+        if mn in ("INC", "DEC"):
+            return self._rmw(ins, F, free, "addq" if mn == "INC" else "subq")
+        if mn == "BIT":
+            s = self.src(ins)
+            if s != "d7":
+                self.o(f"move.b {s},d7")
+            self.stored |= F
+            if F & FV:
+                self.o("btst #6,d7")
+                self.o("sne d3")
+            if F & NZ:
+                self.o("move.b d7,d4")
+                if F & FN:
+                    self.o("ext.w d4")
+                if F & FZ:
+                    self.o("and.b d0,d4")
+                    return {FZ: "eq"}
+                return {FN: "mi"}
+            return {}
+        if mn == "PHA":
+            self.o("move.b d0,0(a2,d6.w)")
+            self.o("subq.b #1,d6")
+            return {}
+        if mn == "PLA":
+            self.o("addq.b #1,d6")
+            self.o("move.b 0(a2,d6.w),d0")
+            return self.nz("d0", F, free, True)
+        if mn == "PHP":
+            self.o("jsr php_get")
+            self.o("move.b d7,0(a2,d6.w)")
+            self.o("subq.b #1,d6")
+            return {}
+        if mn == "PLP":
+            self.o("addq.b #1,d6")
+            self.o("move.b 0(a2,d6.w),d7")
+            self.o("jsr plp_set")
+            return {}
+        if mn in ("CLC", "SEC"):
+            if F & FC:
+                self.o("sf d5" if mn == "CLC" else "st d5")
+            return {}
+        if mn == "CLV":
+            if F & FV:
+                self.o("sf d3")
+            return {}
+        if mn in ("SEI", "CLI", "SED", "CLD"):
+            bit = 2 if mn[2] == "I" else 3
+            self.o(f"{'bset' if mn[0] == 'S' else 'bclr'} #{bit},{VAR_IFLAGS}(a6)")
+            return {}
+        if mn == "NOP":
+            return {}
+        self.warn(ins.loc, f"{ins.text()} is not translated (unofficial opcode)")
+        self.o(f"move.w #{h16(ins.loc[1])},d7")
+        self.o("jsr hook_untranslated")
+        return {}
+
+    def _rmw(self, ins, F, free, op):
+        """INC/DEC/ASL/LSR/ROL/ROR on memory."""
+        m, v = ins.mode, ins.operand
+        shift = op not in ("addq", "subq")
+        rot = op in ("roxl", "roxr")
+        self.stored |= F & FC
+
+        def apply(target):
+            if rot:
+                self.o("add.b d5,d5")
+            self.o(f"{op}.b #1,{target}")
+
+        direct = None
+        if m == ABS:
+            direct = self._abs_direct(v, True)
+            if direct is None:
+                # I/O or mapper register: read, write back unchanged (the
+                # 6502 does), then write the new value
+                rd = self._abs_direct(v, False)
+                if rd:
+                    self.o(f"move.b {rd},d7")
+                    self.o(f"movea.w #{h16(v)},a0")
+                else:
+                    self.o(f"movea.w #{h16(v)},a0")
+                    self.o("jsr io_read")
+                self.o("jsr io_write")
+                apply("d7")
+                if shift and F & FC:
+                    self.o("scs d5")
+                self.nz("d7", F, 0, False)
+                self.o("jsr io_write_rmw2")
+                return {}
+        elif m in (ZP, ZPX):
+            direct = self.dst(ins)
+        elif m == ABSX:
+            ib = self._indexed_base(v, True)
+            if ib:
+                for s in ib[0]:
+                    self.o(s)
+                direct = ib[1].replace("%", "d1")
+            else:
+                self.o("move.w d1,d7")
+                self.o(f"addi.w #{h16(v)},d7")
+                self.o("movea.w d7,a1")
+                self.o("jsr mem_read")
+                apply("d7")
+                if shift and F & FC:
+                    self.o("scs d5")
+                self.nz("d7", F, 0, False)
+                self.o("movea.l a1,a0")
+                self.o("jsr mem_write")
+                return {}
+        if direct is None:
+            raise TranslateError(f"{fmt_loc(ins.loc)}: no operand for {ins.text()}")
+        if not shift:
+            apply(direct)
+            return self.nz(direct, F, free, True)
+        self.o(f"move.b {direct},d7")
+        apply("d7")
+        if F & FC:
+            self.o("scs d5")
+        self.nz("d7", F, 0, False)
+        self.o(f"move.b d7,{direct}")
+        return dict(CCR_NZ)
+
+    # -- control flow --------------------------------------------------------------
+    def emit_branch(self, ins, ccr):
+        flag, when_set = BRANCH[ins.mn]
+        tgt = self.an.resolve(ins.loc, ins.target()) if ins.loc[0].startswith("b") \
+            else (ins.loc[0], ins.target())
+        if ins.loc in self.idle_self:
+            self.o("jsr hook_idle")
+            ccr = {}
+        if flag in ccr:
+            cond = ccr[flag]
+        else:
+            test, cond = REG_TEST[flag]
+            self.o(test)
+        if not when_set:
+            cond = INVERT[cond]
+        self.o(f"b{cond}.w {self.lbl(tgt)}")
+
+    def _targets(self, ins):
+        return sorted(self.an._call_targets(ins))
+
+    def emit_jump(self, ins):
+        """JMP. Returns False (no fall-through)."""
+        an = self.an
+        if ins.mode == IND:
+            p = ins.operand
+            p2 = (p & 0xFF00) | ((p + 1) & 0xFF)  # the 6502 page-wrap bug
+            hi, lo = self._abs_direct(p2, False), self._abs_direct(p, False)
+            if not (hi and lo):
+                raise TranslateError(f"{fmt_loc(ins.loc)}: JMP ({h16(p)}) through I/O")
+            self.o(f"move.b {hi},d7")
+            self.o("lsl.w #8,d7")
+            self.o(f"move.b {lo},d7")
+            self.o("jmp dispatch")
+            return
+        if ins.loc in self.idle_self:
+            self.o("jsr hook_idle")
+            self.o(f"bra.w {loc_label(ins.loc)}")
+            return
+        ts = self._targets(ins)
+        if len(ts) == 1:
+            self.o(f"jmp {self.lbl(ts[0])}")
+        else:
+            if not ts:
+                self.warn(ins.loc, f"{ins.text()}: target bank unknown; chosen at run time")
+            self.o(f"move.w #{h16(ins.operand)},d7")
+            self.o("jmp dispatch")
+
+    def emit_jsr(self, ins):
+        ts = self._targets(ins)
+        dropped = ins.loc in self.an.dropped
+        if dropped:
+            # the callee reads (and drops) its return address: push it for real
+            ret = (ins.loc[1] + 2) & 0xFFFF
+            self.o(f"move.b #{h8(ret >> 8)},0(a2,d6.w)")
+            self.o("subq.b #1,d6")
+            self.o(f"move.b #{h8(ret)},0(a2,d6.w)")
+            self.o("subq.b #1,d6")
+            how = "jmp"
+        else:
+            self.o("subq.b #2,d6")
+            how = "jsr"
+        if len(ts) == 1:
+            if ts[0][0] == "ram" and any(l[0] == "ram" for l in self.ram_changed):
+                self.warn(ins.loc, "calls RAM code that changes while the game runs")
+            self.o(f"{how} {self.lbl(ts[0])}")
+        else:
+            if not ts:
+                self.warn(ins.loc, f"{ins.text()}: target bank unknown; chosen at run time")
+            self.o(f"move.w #{h16(ins.operand)},d7")
+            self.o(f"{how} dispatch")
+
+    def emit_rts(self, ins):
+        an = self.an
+        if ins.loc in self.rts_trick:
+            owners = an.member_of.get(ins.loc, set())
+            normal = [c for e in owners for c in an.callers.get(e, ()) if c not in an.dropped]
+            if normal:
+                self.warn(ins.loc, "RTS is used both as a return and as a jump; "
+                                   "translated as a return")
+            else:
+                self.o("addq.b #2,d6")
+                self.o("move.b 0(a2,d6.w),d7")
+                self.o("lsl.w #8,d7")
+                self.o("subq.b #1,d6")
+                self.o("move.b 0(a2,d6.w),d7")
+                self.o("addq.b #1,d6")
+                self.o("addq.w #1,d7")
+                self.o("jmp dispatch")
+                return
+        self.o("addq.b #2,d6")
+        self.o("rts")
+
+    def emit_rti(self, ins):
+        if ins.loc in self.rti_trick:
+            self.warn(ins.loc, "RTI that does not return to the interrupted code: not supported")
+            self.o(f"move.w #{h16(ins.loc[1])},d7")
+            self.o("jmp hook_untranslated")
+            return
+        # the interrupt wrapper restores the registers, flags and S
+        self.o("rts")
+
+    # -- whole program ------------------------------------------------------------
+    def translate(self):
+        an = self.an
+        out = self.lines
+        out.append("; generated by nes2st; do not edit")
+        out.append(runtime_source(self.fixed))
+        out.append("; ---------------------------------------------------------------------------")
+        out.append("; translated code")
+        prev_ccr, prev_loc = {}, None
+        order = self.order
+        n_ok = 0
+        prog = self.log.progress(len(order), "instructions")
+        cur_region = None
+        for i, l in enumerate(order):
+            if i % 2000 == 0:
+                prog.update(i)
+            ins = an.instrs[l]
+            if l[0] != cur_region:
+                cur_region = l[0]
+                out.append(f"\n; ---- {cur_region} ----")
+            nxt = order[i + 1] if i + 1 < len(order) else None
+            out.append(f"{loc_label(l)}:{' ' * max(1, 12 - len(loc_label(l)))}; {ins.text()}"
+                       f"{'' if ins.traced else '  (never ran)'}")
+            mn = ins.mn
+            ccr_in = prev_ccr if (prev_loc is not None and self.single_pred(l, prev_loc)) else {}
+            ccr = {}
+            falls = True
+            if mn in BRANCHES:
+                self.emit_branch(ins, ccr_in)
+            elif mn == "JMP":
+                self.emit_jump(ins)
+                falls = False
+            elif mn == "JSR":
+                self.emit_jsr(ins)
+                falls = l not in an.dropped
+            elif mn == "RTS":
+                self.emit_rts(ins)
+                falls = False
+            elif mn == "RTI":
+                self.emit_rti(ins)
+                falls = False
+            elif mn == "BRK":
+                self.o("jsr hook_brk")
+                falls = False
+            else:
+                F = DEFS.get(mn, 0) & an.live_out.get(l, ALL)
+                free = 0
+                fl = self.fall_loc(ins)
+                if fl == nxt and nxt is not None:
+                    nins = an.instrs[nxt]
+                    if nins.mn in BRANCHES and self.single_pred(nxt, l) \
+                            and nxt not in self.idle_self:
+                        f = USES[nins.mn]
+                        if F & f and not (an.live_out.get(nxt, ALL) & f):
+                            free = f
+                self.stored = 0
+                ccr = self.emit(ins, F, free)
+                if free and free not in ccr and not free & self.stored:
+                    raise TranslateError(f"{fmt_loc(l)}: flag for the next branch was lost")
+            if falls:
+                fl = self.fall_loc(ins)
+                if fl != nxt:
+                    self.o(f"jmp {self.lbl(fl)}")
+                    ccr = {}
+            prev_ccr, prev_loc = ccr, l
+            n_ok += 1
+        prog.done(len(order))
+        out.append("\n; ---- code with no translation ----")
+        for name, addr in sorted(self.stubs.items()):
+            out.append(f"{name}:")
+            self.o(f"move.w #{h16(addr)},d7")
+            self.o("jmp hook_untranslated")
+        self._emit_dispatch_table()
+        return "\n".join(out) + "\n"
+
+    def dispatch_key(self, loc):
+        r = loc[0]
+        if r == "ram":
+            k = KEY_RAM
+        elif r == "wram":
+            k = KEY_WRAM
+        else:
+            k = int(r[1:])
+        return (k << 16) | loc[1]
+
+    def _emit_dispatch_table(self):
+        ents = sorted((self.dispatch_key(l), loc_label(l)) for l in self.dispatch)
+        self.lines.append("\n; ---- dispatch table: (bank << 16 | address, code) ----")
+        self.lines.append("    even")
+        self.lines.append("disp_table:")
+        for k, name in ents:
+            self.o(f"dc.l ${k:06X},{name}")
+        self.lines.append(f"disp_count equ {len(ents)}")
+        self.n_dispatch = len(ents)
+
+    def entry_labels(self):
+        """Labels of the reset, NMI and IRQ handlers."""
+        an = self.an
+        out = {}
+        for vec, name in ((0xFFFA, "nmi"), (0xFFFC, "reset"), (0xFFFE, "irq")):
+            off = an.nes.mapper.prg_offset(vec)
+            addr = an.cart.prg[off] | (an.cart.prg[off + 1] << 8)
+            loc = an.resolve((f"b{off // 0x4000}", vec), addr)
+            if loc in an.instrs:
+                out[name] = loc_label(loc)
+        return out

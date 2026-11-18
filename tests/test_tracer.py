@@ -62,11 +62,10 @@ def build_rom():
     op("JSR", "abs", "readptr")
     op("LDA", "imm", 0x03); op("STA", "zp", 0x21)
     op("JSR", "abs", "readptr")
-    # sprite 0 at line 20, rendering + NMI on
+    # sprite 0 at line 20, rendering on
     op("LDA", "imm", 20); op("STA", "abs", 0x0200)
     op("LDA", "imm", 2); op("STA", "abs", 0x4014)
     op("LDA", "imm", 0x18); op("STA", "abs", 0x2001)
-    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
     op("JSR", "abs", "do_tab2")
     # a table handler switches to bank 1 and jumps into banked code; that
     # code's RTS returns here, past the routine that owns the table
@@ -77,6 +76,8 @@ def build_rom():
     # comes back here with bank 1 mapped
     op("JSR", "abs", "helper3")
     L("after_h3"); op("JSR", "abs", 0x82F0)
+    # NMI on, then wait for vblank; from here on the work happens per frame
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
     L("vbw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vbw")
     L("main")
     L("s0clear"); op("BIT", "abs", 0x2002); op("BVS", "rel", "s0clear")

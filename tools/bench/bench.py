@@ -1,0 +1,469 @@
+"""PC test bench: runs the translated 68000 code in Unicorn next to the
+tracer's own 6502 NES and reports the first frame where NES RAM differs.
+
+Both sides get the same buttons. The 6502 side runs frame by frame as
+usual; the 68000 side runs the main thread until it waits (idle loop,
+vblank or sprite 0 wait), then runs the NMI handler. After each NMI both
+sides' RAM and cartridge RAM are compared.
+
+Stack-page bytes last written by a JSR or an interrupt on the 6502 side
+are left out of the comparison: the translated code keeps return addresses
+on the 68000 stack instead.
+"""
+
+import bisect
+import re
+
+from unicorn import Uc, UcError, UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, UC_HOOK_CODE, \
+    UC_HOOK_MEM_WRITE
+from unicorn.m68k_const import (UC_CPU_M68K_M68000, UC_M68K_REG_PC, UC_M68K_REG_A0,
+                                UC_M68K_REG_A2, UC_M68K_REG_A3, UC_M68K_REG_A4,
+                                UC_M68K_REG_A5, UC_M68K_REG_A6, UC_M68K_REG_A7,
+                                UC_M68K_REG_D0, UC_M68K_REG_D6, UC_M68K_REG_D7,
+                                UC_M68K_REG_SR)
+
+from tools.analyzer.analyze import Analysis, fmt_loc, parse_loc
+from tools.m68k.asm import assemble
+from tools.tracer.cpu6502 import TABLE
+from tools.tracer.nes import NES
+from tools.translator.runtime import HOOKS, VAR_BANK, VARS_SIZE
+from tools.translator.translate import Translator
+
+VARS = 0x010000
+NES_RAM = 0x020000
+NES_WRAM = 0x030000
+STACK_TOP = 0x00F000
+PRG = 0x100000
+CODE = 0x200000
+HOOK_BASE = 0xF00000
+DONE = 0xF00200
+MEM_SIZE = 0x1000000
+MAX_STEPS = 20_000_000
+
+LABEL_RE = re.compile(r"^(b\d+|ram|wram)_([0-9A-F]{4})$")
+YIELDS = {"hook_idle", "hook_vblank", "hook_s0_clear"}
+
+
+class BenchError(Exception):
+    pass
+
+
+def hook_symbols():
+    syms = {"prg": PRG}
+    for i, h in enumerate(HOOKS):
+        syms[h] = HOOK_BASE + 4 * i
+    return syms
+
+
+def build(rom, trace, log=None):
+    """Analysis + translation + assembly. Returns (analysis, translator,
+    code bytes, symbols)."""
+    an = Analysis(rom, trace, log=log).run()
+    tr = Translator(an, log=log)
+    src = tr.translate()
+    code, syms = assemble(src, base=CODE, symbols=hook_symbols())
+    tr.source = src
+    return an, tr, code, syms
+
+
+class Reference:
+    """The tracer's 6502 NES, with a snapshot of RAM after each NMI and the
+    last instruction to write each RAM byte."""
+
+    def __init__(self, rom, region):
+        self.nes = NES(rom, region=region)
+        n = self.nes
+        self.snaps = []          # (frame, ram, wram, writers)
+        self.writer = {}         # address -> (pc, bank at $8000, kind)
+        self._int = []
+        self._in_int = False
+        cpu, bus = n.cpu, n.bus
+        cpu.hook = self._on_instr
+        cpu.hook_int = self._on_int
+        orig_int = cpu._interrupt
+
+        def interrupt(vector, kind):
+            self._in_int = True
+            try:
+                orig_int(vector, kind)
+            finally:
+                self._in_int = False
+        cpu._interrupt = interrupt
+        orig_write = bus.write
+
+        def write(addr, value):
+            if addr < 0x2000 or 0x6000 <= addr < 0x8000:
+                key = addr & 0x7FF if addr < 0x2000 else addr
+                kind = "int" if self._in_int else None
+                self.writer[key] = (cpu.op_pc, n.mapper.prg_offset(0x8000) // 0x4000, kind)
+            orig_write(addr, value)
+        bus.write = write
+        cpu.write = write
+
+    def _on_int(self, kind, from_pc, target):
+        self._int.append(kind)
+
+    def _on_instr(self, pc, opcode, mn, mode, ea, sp_before):
+        if mn == "RTI" and self._int:
+            kind = self._int.pop()
+            if kind == "nmi":
+                b = self.nes.bus
+                self.snaps.append((self.nes.frame, bytes(b.ram), bytes(b.wram),
+                                   dict(self.writer)))
+
+    def run_frame(self, buttons):
+        self.nes.run_frame(buttons)
+
+    def where(self, w):
+        pc, bank, kind = w
+        if pc >= 0xC000 or pc < 0x8000:
+            loc = self.nes.mapper.prg_offset(pc) // 0x4000 if pc >= 0x8000 else None
+            r = f"b{loc}" if loc is not None else ("ram" if pc < 0x2000 else "wram")
+        else:
+            r = f"b{bank}"
+        return f"{r}:{pc:04X}"
+
+    def is_stack_push(self, w):
+        pc, bank, kind = w
+        if kind == "int":
+            return True
+        n = self.nes
+        if pc < 0x2000:
+            op = n.bus.ram[pc & 0x7FF]
+        elif pc >= 0x8000:
+            off = n.mapper.prg_offset(pc) if pc >= 0xC000 else bank * 0x4000 + (pc & 0x3FFF)
+            op = n.cart.prg[off]
+        else:
+            op = n.bus.wram[pc - 0x6000]
+        ent = TABLE[op]
+        return ent is not None and ent[0] in ("JSR", "BRK")
+
+
+class Translated:
+    """Translated code running in Unicorn, with the tracer's NES used for
+    the PPU, controllers and mapper."""
+
+    def __init__(self, rom, an, tr, code, syms, region):
+        self.an, self.tr, self.syms = an, tr, syms
+        self.io = NES(rom, region=region)
+        self.fixed = tr.fixed
+        self.nmi_count = 0
+        self.buttons = 0
+        self.error = None
+        self.stop = None
+        self.in_nmi = False
+        self.phase = "render"   # "render" until the NMI, then "vblank"
+        self.writer = {}
+        uc = Uc(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN)
+        uc.ctl_set_cpu_model(UC_CPU_M68K_M68000)
+        uc.mem_map(0, MEM_SIZE)
+        uc.mem_write(PRG, bytes(an.cart.prg))
+        uc.mem_write(CODE, code)
+        for i, h in enumerate(HOOKS):
+            uc.mem_write(HOOK_BASE + 4 * i, b"\x4e\x75")
+        uc.mem_write(DONE, b"\x4e\x71")
+        self.uc = uc
+        self.hook_by_addr = {HOOK_BASE + 4 * i: h for i, h in enumerate(HOOKS)}
+        uc.hook_add(UC_HOOK_CODE, self._on_hook, begin=HOOK_BASE, end=HOOK_BASE + 4 * len(HOOKS))
+        uc.hook_add(UC_HOOK_MEM_WRITE, self._on_write, begin=NES_RAM, end=NES_RAM + 0x7FF)
+        uc.hook_add(UC_HOOK_MEM_WRITE, self._on_write, begin=NES_WRAM, end=NES_WRAM + 0x1FFF)
+        # address -> 6502 location, for reports
+        labels = sorted((a, n) for n, a in syms.items() if LABEL_RE.match(n))
+        self._lab_addr = [a for a, _ in labels]
+        self._lab_name = [n for _, n in labels]
+        self.rt_start = syms["dispatch"]
+        self.rt_end = labels[0][0] if labels else CODE
+        self.code_end = CODE + len(code)
+        self.entries = tr.entry_labels()
+        if "reset" not in self.entries:
+            raise BenchError("reset code was not translated")
+        # registers
+        reg = uc.reg_write
+        for r in range(8):
+            reg(UC_M68K_REG_D0 + r, 0)
+        reg(UC_M68K_REG_D6, self.io.cpu.sp)
+        reg(UC_M68K_REG_A2, NES_RAM + 0x100)
+        reg(UC_M68K_REG_A4, NES_WRAM)
+        reg(UC_M68K_REG_A5, NES_RAM)
+        reg(UC_M68K_REG_A6, VARS)
+        # a fresh Unicorn 68000 aborts on the first instruction that needs
+        # the old flags (addx, btst...) until SR has been written once.
+        # Supervisor mode, so A7 must be set after this.
+        reg(UC_M68K_REG_SR, 0x2700)
+        reg(UC_M68K_REG_A7, STACK_TOP)
+        self._set_bank()
+        self.pc = syms[self.entries["reset"]]
+
+    # -- helpers -------------------------------------------------------------
+    def loc_of(self, addr):
+        """6502 location of the translated code at a 68000 address."""
+        i = bisect.bisect_right(self._lab_addr, addr) - 1
+        if i < 0 or addr < self._lab_addr[0]:
+            return "runtime"
+        r, a = self._lab_name[i].split("_")
+        return f"{r}:{a}"
+
+    def caller_loc(self, pc):
+        """6502 instruction for a 68000 address; for runtime routines the
+        instruction that called it, if known."""
+        if pc < CODE:
+            return "?"
+        return self.loc_of(pc)
+
+    def _set_bank(self):
+        m = self.io.mapper
+        bank = m.prg_offset(0x8000) // 0x4000
+        if m.prg_offset(0xC000) // 0x4000 != self.fixed:
+            raise BenchError(f"the game mapped bank {m.prg_offset(0xC000) // 0x4000} at $C000; "
+                             f"only bank {self.fixed} there is supported")
+        self.uc.reg_write(UC_M68K_REG_A3, PRG + bank * 0x4000)
+        self.uc.mem_write(VARS + VAR_BANK, bytes([bank]))
+
+    def _d7(self, v):
+        self.uc.reg_write(UC_M68K_REG_D7, v)
+
+    # -- hooks -----------------------------------------------------------------
+    def _on_write(self, uc, access, addr, size, value, user):
+        pc = uc.reg_read(UC_M68K_REG_PC)
+        if self.rt_start <= pc < self.rt_end:
+            # inside mem_write and friends: remember who called it
+            sp = uc.reg_read(UC_M68K_REG_A7)
+            for off in (0, 4, 8):
+                ret = int.from_bytes(uc.mem_read(sp + off, 4), "big")
+                if self.rt_end <= ret < self.code_end:
+                    pc = ret - 2
+                    break
+        base = NES_RAM if addr < NES_WRAM else NES_WRAM
+        for i in range(size):
+            a = addr + i - base
+            key = a if base == NES_RAM else 0x6000 + a
+            self.writer[key] = pc
+
+    def _on_hook(self, uc, address, size, user):
+        name = self.hook_by_addr.get(address)
+        if name is None:
+            return
+        try:
+            self._hook(name)
+        except Exception as e:  # report after Unicorn returns
+            self.error = e
+            uc.emu_stop()
+
+    def _hook(self, name):
+        uc, io = self.uc, self.io
+        a0 = uc.reg_read(UC_M68K_REG_A0) & 0xFFFF
+        d7 = uc.reg_read(UC_M68K_REG_D7)
+        if name == "io_read":
+            v = io.bus.read(a0)
+            self._d7((d7 & ~0xFF) | v)
+        elif name in ("io_write", "io_write_rmw2"):
+            v = d7 & 0xFF
+            if a0 == 0x4014:
+                ppu = io.ppu
+                src = (v << 8)
+                for i in range(256):
+                    ppu.oam[(ppu.oam_addr + i) & 0xFF] = self.read6502(src + i)
+            else:
+                io.bus.rmw_second_write = name == "io_write_rmw2"
+                io.bus.write(a0, v)
+                io.bus.rmw_second_write = False
+                if a0 >= 0x8000:
+                    self._set_bank()
+        elif name == "hook_s0_set":
+            # sprite 0 is hit while the screen is drawn
+            self.phase = "render"
+            self._d7((d7 & ~0xFF) | 0x40)
+        elif name == "hook_s0_clear" and (self.phase == "vblank" or self.in_nmi):
+            # the flag clears at the end of vblank, before the next NMI
+            self.phase = "render"
+            self._d7(d7 & ~0xFF)
+        elif name in YIELDS:
+            if self.in_nmi:
+                raise BenchError(f"the NMI handler waits ({name}); not supported")
+            self.stop = name
+            uc.emu_stop()
+        elif name == "hook_miss":
+            bank = uc.mem_read(VARS + VAR_BANK, 1)[0]
+            raise BenchError(f"no translated code for ${d7 & 0xFFFF:04X} "
+                             f"(bank {bank} mapped at $8000), called from "
+                             f"{self.caller_loc(uc.reg_read(UC_M68K_REG_PC))}")
+        elif name == "hook_untranslated":
+            raise BenchError(f"ran into ${d7 & 0xFFFF:04X}, which has no translation")
+        elif name == "hook_brk":
+            raise BenchError("BRK")
+
+    def read6502(self, addr):
+        if addr < 0x2000:
+            return self.uc.mem_read(NES_RAM + (addr & 0x7FF), 1)[0]
+        if 0x6000 <= addr < 0x8000:
+            return self.uc.mem_read(NES_WRAM + addr - 0x6000, 1)[0]
+        if addr >= 0x8000:
+            return self.an.cart.prg[self.io.mapper.prg_offset(addr)]
+        return 0
+
+    # -- running -----------------------------------------------------------------
+    def _emu(self, begin, until):
+        self.stop = None
+        try:
+            self.uc.emu_start(begin, until, count=MAX_STEPS)
+        except UcError as e:
+            pc = self.uc.reg_read(UC_M68K_REG_PC)
+            raise BenchError(f"68000 error {e} at ${pc:06X} ({self.loc_of(pc)})") from None
+        if self.error:
+            e, self.error = self.error, None
+            raise e
+
+    def _finish_hook(self):
+        """After stopping at a waiting hook: return from it (it is an rts)."""
+        uc = self.uc
+        pc = uc.reg_read(UC_M68K_REG_PC)
+        if HOOK_BASE <= pc < HOOK_BASE + 4 * len(HOOKS):
+            sp = uc.reg_read(UC_M68K_REG_A7)
+            ret = int.from_bytes(uc.mem_read(sp, 4), "big")
+            uc.reg_write(UC_M68K_REG_A7, sp + 4)
+            pc = ret
+        return pc
+
+    def run_main(self):
+        """Run the main thread until it waits. Returns the hook it waited in."""
+        self._emu(self.pc, DONE)
+        if self.stop is None:
+            pc = self.uc.reg_read(UC_M68K_REG_PC)
+            raise BenchError(f"main code ran {MAX_STEPS} 68000 instructions without "
+                             f"waiting; now at {self.loc_of(pc)}")
+        self.pc = self._finish_hook()
+        return self.stop
+
+    def resume(self, why):
+        """After the frame passed (and the NMI ran if enabled): the value the
+        waiting hook returns."""
+        self.phase = "vblank"
+        d7 = self.uc.reg_read(UC_M68K_REG_D7) & ~0xFF
+        if why == "hook_vblank":
+            self.uc.reg_write(UC_M68K_REG_D7, d7 | 0x80)
+        elif why == "hook_s0_clear":
+            self.phase = "render"
+            self.uc.reg_write(UC_M68K_REG_D7, d7)
+
+    def nmi_enabled(self):
+        return bool(self.io.ppu.ctrl & 0x80)
+
+    def run_nmi(self):
+        uc = self.uc
+        if "nmi" not in self.entries:
+            raise BenchError("NMI handler was not translated")
+        ctx = uc.context_save()
+        sp = uc.reg_read(UC_M68K_REG_A7) - 4
+        uc.mem_write(sp, DONE.to_bytes(4, "big"))
+        uc.reg_write(UC_M68K_REG_A7, sp)
+        uc.reg_write(UC_M68K_REG_D6, (uc.reg_read(UC_M68K_REG_D6) - 3) & 0xFF)
+        self.io.ppu.status |= 0x80
+        self.io.bus.pad_state = self.buttons
+        self.phase = "vblank"
+        self.in_nmi = True
+        try:
+            self._emu(self.syms[self.entries["nmi"]], DONE)
+        finally:
+            self.in_nmi = False
+        if uc.reg_read(UC_M68K_REG_PC) != DONE:
+            raise BenchError("NMI handler did not return")
+        uc.context_restore(ctx)
+        self.io.ppu.status &= 0x3F
+        self.nmi_count += 1
+
+    def ram(self):
+        return bytes(self.uc.mem_read(NES_RAM, 0x800)), bytes(self.uc.mem_read(NES_WRAM, 0x2000))
+
+
+def compare(ref, tr, snap, ram, wram, limit=12):
+    """Differences between a reference snapshot and translated memory."""
+    frame, rram, rwram, writers = snap
+    diffs = []
+    for a in range(0x800):
+        if rram[a] != ram[a]:
+            w = writers.get(a)
+            if 0x100 <= a < 0x200 and w and ref.is_stack_push(w):
+                continue
+            diffs.append((a, rram[a], ram[a], w))
+    for a in range(0x2000):
+        if rwram[a] != wram[a]:
+            diffs.append((0x6000 + a, rwram[a], wram[a], writers.get(0x6000 + a)))
+    return diffs
+
+
+def describe(ref, tr, an, d):
+    a, rv, tv, w = d
+    rw = ref.where(w) if w else "never written"
+    ins = an.instrs.get(parse_loc(rw)) if w else None
+    rw_s = f"{rw} {ins.text()}" if ins else rw
+    tpc = tr.writer.get(a)
+    tw = tr.caller_loc(tpc) if tpc is not None else "never written"
+    return (f"${a:04X}: 6502 ${rv:02X} (last written by {rw_s}), "
+            f"68000 ${tv:02X} (last written by {tw})")
+
+
+class Result:
+    def __init__(self):
+        self.ok = False
+        self.nmis = 0
+        self.frame = None
+        self.diffs = []
+        self.error = None
+        self.lines = []
+
+
+def run(rom, trace, nmis, buttons, region="pal", log=None, built=None):
+    """Compare `nmis` NMIs. buttons(frame) -> button mask held that frame."""
+    from tools.progress import Log
+    log = log or Log(quiet=True)
+    an, tr, code, syms = built or build(rom, trace, log=log)
+    res = Result()
+    res.warnings = tr.warnings
+    log.info(f"Translated {len(an.instrs)} instructions into {len(code) // 1024} KB of "
+             f"68000 code ({tr.n_dispatch} dispatch entries, {len(tr.stubs)} untranslated "
+             f"targets)")
+    ref = Reference(rom, region)
+    log.info(f"Running the 6502 reference for {nmis} NMIs")
+    prog = log.progress(nmis, "NMI")
+    f = 0
+    while len(ref.snaps) < nmis and f < nmis + 120:
+        ref.run_frame(buttons(f))
+        f += 1
+        prog.update(len(ref.snaps))
+    prog.done(len(ref.snaps))
+    if len(ref.snaps) < nmis:
+        log.info(f"The 6502 side only ran {len(ref.snaps)} NMIs in {f} frames")
+    t = Translated(rom, an, tr, code, syms, region)
+    log.info("Running the translated code")
+    prog = log.progress(len(ref.snaps), "NMI")
+    try:
+        for k, snap in enumerate(ref.snaps):
+            t.buttons = buttons(snap[0])
+            t.io.bus.pad_state = t.buttons
+            for _ in range(1000):
+                why = t.run_main()
+                ran = t.nmi_enabled()
+                if ran:
+                    t.run_nmi()
+                t.resume(why)
+                if ran:
+                    break
+            else:
+                raise BenchError("main code waited 1000 times with the NMI off")
+            ram, wram = t.ram()
+            diffs = compare(ref, t, snap, ram, wram)
+            res.nmis = k + 1
+            prog.update(k + 1)
+            if diffs:
+                res.frame = snap[0]
+                res.diffs = diffs
+                res.lines = [describe(ref, t, an, d) for d in diffs[:16]]
+                break
+        else:
+            res.ok = True
+    except BenchError as e:
+        res.error = str(e)
+        res.frame = ref.snaps[res.nmis][0] if res.nmis < len(ref.snaps) else None
+    prog.done(res.nmis)
+    res.translated = t
+    return res

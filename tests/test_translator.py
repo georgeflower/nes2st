@@ -1,0 +1,197 @@
+"""Translator and test bench: the translated 68000 code must leave NES RAM
+exactly as the 6502 does."""
+import os
+import random
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from tests.romgen import Asm, ines
+from tests.test_tracer import build_rom
+from tools.bench.bench import run
+from tools.tracer.nes import NES
+from tools.tracer.trace import Tracer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def trace_of(rom, frames=10):
+    nes = NES(rom)
+    tr = Tracer(nes)
+    for _ in range(frames):
+        nes.run_frame()
+    return tr.to_json()
+
+
+READS = ["LDA", "LDX", "LDY", "AND", "ORA", "EOR", "ADC", "SBC", "CMP", "CPX", "CPY", "BIT"]
+RMW = ["INC", "DEC", "ASL", "LSR", "ROL", "ROR"]
+IMPLIED = ["TAX", "TAY", "TXA", "TYA", "INX", "INY", "DEX", "DEY", "CLC", "SEC", "CLV",
+           "ASL", "LSR", "ROL", "ROR", "PHA", "PLA", "PHP", "PLP", "TSX"]
+MODES = {
+    "LDA": ["imm", "zp", "zpx", "abs", "absx", "absy", "indy", "indx"],
+    "LDX": ["imm", "zp", "zpy", "abs", "absy"],
+    "LDY": ["imm", "zp", "zpx", "abs", "absx"],
+    "AND": ["imm", "zp", "zpx", "abs", "absx", "indy"],
+    "ORA": ["imm", "zp", "abs", "absy", "indx"],
+    "EOR": ["imm", "zp", "zpx", "abs", "indy"],
+    "ADC": ["imm", "zp", "zpx", "abs", "absx", "indy"],
+    "SBC": ["imm", "zp", "zpx", "abs", "absy", "indy"],
+    "CMP": ["imm", "zp", "zpx", "abs", "absx", "indy"],
+    "CPX": ["imm", "zp", "abs"],
+    "CPY": ["imm", "zp", "abs"],
+    "BIT": ["zp", "abs"],
+    "STA": ["zp", "zpx", "abs", "absx", "absy", "indy", "indx"],
+    "STX": ["zp", "zpy", "abs"],
+    "STY": ["zp", "zpx", "abs"],
+    "INC": ["zp", "zpx", "abs", "absx"],
+    "DEC": ["zp", "zpx", "abs", "absx"],
+    "ASL": ["zp", "zpx", "abs", "absx"],
+    "LSR": ["zp", "zpx", "abs", "absx"],
+    "ROL": ["zp", "zpx", "abs", "absx"],
+    "ROR": ["zp", "zpx", "abs", "absx"],
+}
+BRANCH_FOR = {"N": ["BMI", "BPL"], "Z": ["BEQ", "BNE"], "C": ["BCC", "BCS"], "V": ["BVC", "BVS"]}
+KILL = {"N": ["PHA", "PLA"], "Z": ["PHA", "PLA"], "C": ["CLC"], "V": ["CLV"]}
+SETS = {"LDA": "NZ", "LDX": "NZ", "LDY": "NZ", "AND": "NZ", "ORA": "NZ", "EOR": "NZ",
+        "ADC": "NZCV", "SBC": "NZCV", "CMP": "NZC", "CPX": "NZC", "CPY": "NZC", "BIT": "NZV",
+        "INC": "NZ", "DEC": "NZ", "ASL": "NZC", "LSR": "NZC", "ROL": "NZC", "ROR": "NZC",
+        "TAX": "NZ", "TAY": "NZ", "TXA": "NZ", "TYA": "NZ", "INX": "NZ", "INY": "NZ",
+        "DEX": "NZ", "DEY": "NZ", "PLA": "NZ", "TSX": "NZ"}
+
+
+def fuzz_rom(seed, n_ops=180):
+    """Random instructions, each followed by a dump of A, X, Y and P to RAM.
+    Some are followed by a branch over an INY, then an instruction that
+    makes the branch's flag dead, so the flag only lives until the branch."""
+    rng = random.Random(seed)
+    a = Asm(0xC000)
+    L, op = a.label, a.op
+    L("reset")
+    op("SEI"); op("CLD"); op("LDX", "imm", 0xFF); op("TXS")
+    for zp in range(0x10, 0x40):
+        op("LDA", "imm", rng.randrange(256)); op("STA", "zp", zp)
+    op("LDA", "imm", 0x00); op("STA", "zp", 0x20)
+    op("LDA", "imm", 0x02); op("STA", "zp", 0x21)       # ($20) -> $0200
+    op("LDA", "imm", 0x10); op("STA", "zp", 0x30)
+    op("LDA", "imm", 0x02); op("STA", "zp", 0x31)       # ($30) -> $0210
+    for i in range(0, 0x100, 7):
+        op("LDA", "imm", rng.randrange(256)); op("STA", "abs", 0x0200 + i)
+    op("LDA", "imm", rng.randrange(256)); op("LDX", "imm", rng.randrange(256))
+    op("LDY", "imm", rng.randrange(256))
+    depth = 0
+
+    def operand(mode):
+        if mode in ("zp", "zpx", "zpy"):
+            return rng.randrange(0x10, 0x40)
+        if mode in ("abs", "absx", "absy"):
+            return 0x0200 + rng.randrange(0x100) if mode == "abs" else 0x0200
+        if mode == "indy":
+            return 0x20
+        if mode == "indx":
+            return 0x30
+        return rng.randrange(256)
+
+    for i in range(n_ops):
+        kind = rng.random()
+        if kind < 0.45:
+            mn = rng.choice(READS)
+            mode = rng.choice(MODES[mn])
+            if mode == "indx":
+                op("LDX", "imm", 0)
+            op(mn, mode, operand(mode))
+        elif kind < 0.6:
+            mn = rng.choice(RMW)
+            mode = rng.choice(MODES[mn])
+            op(mn, mode, operand(mode))
+        elif kind < 0.7:
+            mn = rng.choice(["STA", "STX", "STY"])
+            mode = rng.choice(MODES[mn])
+            if mode == "indx":
+                op("LDX", "imm", 0)
+            op(mn, mode, operand(mode))
+        else:
+            mn = rng.choice(IMPLIED)
+            if mn == "PHA" or mn == "PHP":
+                if depth > 8:
+                    continue
+                depth += 1
+            if mn == "PLA" or mn == "PLP":
+                if depth == 0:
+                    continue
+                depth -= 1
+            op(mn, "acc" if mn in RMW else "imp")
+        if mn in SETS and rng.random() < 0.5:
+            f = rng.choice(SETS[mn])
+            br = rng.choice(BRANCH_FOR[f])
+            op(br, "rel", f"skip{i}")
+            op("INY")
+            L(f"skip{i}")
+            # make the branch's flag dead, and sometimes every flag the op sets
+            kill = set(SETS[mn]) if rng.random() < 0.5 else {f}
+            ops = []
+            for g in "NZCV":
+                if g in kill:
+                    ops += [k for k in KILL[g] if k not in ops]
+            for k in ops:
+                op(k)
+        # dump the registers and flags
+        op("PHP")
+        op("STA", "abs", 0x0400 + i)
+        op("STX", "abs", 0x0500 + i)
+        op("STY", "abs", 0x0600 + i)
+        op("PLA")
+        op("STA", "abs", 0x0700 + i)
+        op("PHA")
+        op("LDA", "abs", 0x0400 + i)
+        op("PLP")
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    L("idle"); op("JMP", "abs", "idle")
+    L("nmi"); op("RTI")
+    code = bytearray(a.assemble())
+    assert len(code) < 0x3FFA, len(code)
+    code += bytes(0x4000 - len(code))
+    code[0x3FFA:0x4000] = bytes((a.labels["nmi"] & 0xFF, a.labels["nmi"] >> 8,
+                                 a.labels["reset"] & 0xFF, a.labels["reset"] >> 8,
+                                 a.labels["nmi"] & 0xFF, a.labels["nmi"] >> 8))
+    return ines([bytes(code)], mapper=0)
+
+
+class TranslatorTest(unittest.TestCase):
+    def test_test_rom(self):
+        rom, _ = build_rom()
+        res = run(rom, trace_of(rom), 8, lambda f: 0)
+        self.assertIsNone(res.error)
+        self.assertTrue(res.ok, "\n".join(res.lines))
+        self.assertEqual(res.nmis, 8)
+
+    def test_random_instructions(self):
+        for seed in range(6):
+            with self.subTest(seed=seed):
+                rom = fuzz_rom(seed)
+                res = run(rom, trace_of(rom, 3), 2, lambda f: 0)
+                self.assertIsNone(res.error)
+                self.assertTrue(res.ok, f"seed {seed}:\n" + "\n".join(res.lines))
+
+    def test_cli(self):
+        rom, _ = build_rom()
+        with tempfile.TemporaryDirectory() as d:
+            rp = os.path.join(d, "t.nes")
+            with open(rp, "wb") as f:
+                f.write(rom)
+            tp = os.path.join(d, "t.json")
+            subprocess.run([sys.executable, "-m", "tools.tracer", "run", rp, "--frames", "10",
+                            "--out", tp, "-q"], cwd=ROOT, check=True, capture_output=True)
+            out = os.path.join(d, "t.s")
+            subprocess.run([sys.executable, "-m", "tools.translator", rp, tp, "--out", out, "-q"],
+                           cwd=ROOT, check=True, capture_output=True)
+            with open(out, encoding="utf-8") as f:
+                self.assertIn("disp_table:", f.read())
+            r = subprocess.run([sys.executable, "-m", "tools.bench", rp, tp, "--nmis", "6"],
+                               cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("match", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

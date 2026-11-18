@@ -1,0 +1,216 @@
+"""68000 runtime that translated code calls into.
+
+Registers while translated code runs:
+
+    d0 = A     d1 = X     d2 = Y      (bytes; upper 24 bits always 0)
+    d3 = V     ($00 or $FF)
+    d4 = N/Z   (low byte zero <=> Z; bit 15 = N when N is needed)
+    d5 = C     ($00 or nonzero)
+    d6 = S     (6502 stack pointer, byte; upper bits 0)
+    d7 = scratch, and value in/out of the helpers
+    a0, a1 = scratch
+    a2 = NES stack page ($0100 in NES RAM)
+    a3 = PRG bank mapped at $8000
+    a4 = cartridge RAM ($6000)
+    a5 = NES RAM ($0000)
+    a6 = runtime variables (VAR_*)
+
+The hooks (io_read, io_write, the waits, ...) are addresses supplied by
+whatever runs the code: the PC test bench, or later the ST runtime.
+Every hook keeps all registers except d7 (and a0 where noted).
+"""
+
+VAR_BANK = 0     # byte: PRG bank number mapped at $8000
+VAR_IFLAGS = 1   # byte: 6502 I and D flags ($04, $08) for PHP/PLP
+VARS_SIZE = 16
+
+HOOKS = [
+    "io_read",        # a0.w = address -> d7.b
+    "io_write",       # a0.w = address, d7.b = value
+    "io_write_rmw2",  # second write of a read-modify-write (MMC1 ignores it)
+    "hook_idle",      # main thread has nothing to do until the next NMI
+    "hook_vblank",    # a vblank busy-wait: d7.b = $2002 value that ends it
+    "hook_s0_set",    # wait for sprite 0 hit: d7.b = $2002 value with bit 6 set
+    "hook_s0_clear",  # wait for sprite 0 to clear: d7.b = value with bit 6 clear
+    "hook_miss",      # dispatch found no translated code: d7.w = address
+    "hook_untranslated",  # fell into code that was never translated
+    "hook_brk",       # BRK
+]
+
+KEY_RAM = 0x40
+KEY_WRAM = 0x41
+
+
+def runtime_source(fixed_bank):
+    """Assembly for the runtime routines. `fixed_bank` is the PRG bank at
+    $C000 (the dispatch key for addresses there)."""
+    return f"""
+; ---------------------------------------------------------------------------
+; nes2st runtime
+; ---------------------------------------------------------------------------
+
+; dispatch: jump to the translated code for 6502 address d7.w, using the
+; bank mapped at $8000 for $8000-$BFFF. Called with jsr (a call) or jmp.
+dispatch:
+    movem.l d4-d6/a1,-(sp)
+    andi.l  #$FFFF,d7
+    cmpi.w  #$8000,d7
+    bcs.s   .low
+    cmpi.w  #$C000,d7
+    bcc.s   .fixed
+    moveq   #0,d6
+    move.b  {VAR_BANK}(a6),d6
+    bra.s   .key
+.fixed:
+    moveq   #{fixed_bank},d6
+    bra.s   .key
+.low:
+    moveq   #{KEY_RAM},d6
+    cmpi.w  #$6000,d7
+    bcs.s   .key
+    moveq   #{KEY_WRAM},d6
+.key:
+    swap    d6
+    clr.w   d6
+    or.l    d6,d7
+    lea     disp_table,a0
+    moveq   #0,d5
+    move.w  #disp_count-1,d6
+.search:
+    cmp.w   d5,d6
+    blt.s   .miss
+    move.w  d5,d4
+    add.w   d6,d4
+    lsr.w   #1,d4
+    movea.w d4,a1
+    adda.l  a1,a1
+    adda.l  a1,a1
+    adda.l  a1,a1
+    adda.l  a0,a1
+    cmp.l   (a1),d7
+    beq.s   .found
+    blt.s   .lower
+    move.w  d4,d5
+    addq.w  #1,d5
+    bra.s   .search
+.lower:
+    move.w  d4,d6
+    subq.w  #1,d6
+    bra.s   .search
+.found:
+    move.l  4(a1),a0
+    movem.l (sp)+,d4-d6/a1
+    jmp     (a0)
+.miss:
+    movem.l (sp)+,d4-d6/a1
+    jmp     hook_miss
+
+; mem_read: d7.w = 6502 address -> d7.b (a0 used)
+mem_read:
+    cmpi.w  #$2000,d7
+    bcs.s   .ram
+    cmpi.w  #$6000,d7
+    bcs.s   .io
+    cmpi.w  #$8000,d7
+    bcs.s   .wram
+    cmpi.w  #$C000,d7
+    bcs.s   .sw
+    andi.w  #$3FFF,d7
+    lea     prg+{fixed_bank * 0x4000},a0
+    move.b  0(a0,d7.w),d7
+    rts
+.sw:
+    andi.w  #$3FFF,d7
+    move.b  0(a3,d7.w),d7
+    rts
+.wram:
+    subi.w  #$6000,d7
+    move.b  0(a4,d7.w),d7
+    rts
+.ram:
+    andi.w  #$7FF,d7
+    move.b  0(a5,d7.w),d7
+    rts
+.io:
+    movea.w d7,a0
+    jmp     io_read
+
+; mem_write: a0.w = 6502 address, d7.b = value
+mem_write:
+    move.l  d6,-(sp)
+    move.w  a0,d6
+    cmpi.w  #$2000,d6
+    bcs.s   .ram
+    cmpi.w  #$6000,d6
+    bcs.s   .io
+    cmpi.w  #$8000,d6
+    bcs.s   .wram
+.io:
+    move.l  (sp)+,d6
+    jmp     io_write
+.wram:
+    subi.w  #$6000,d6
+    move.b  d7,0(a4,d6.w)
+    move.l  (sp)+,d6
+    rts
+.ram:
+    andi.w  #$7FF,d6
+    move.b  d7,0(a5,d6.w)
+    move.l  (sp)+,d6
+    rts
+
+; zp_ptr: d7 = zero-page address (upper bits 0) -> d7.w = word there,
+; wrapping inside page zero
+zp_ptr:
+    move.l  d6,-(sp)
+    moveq   #0,d6
+    move.b  d7,d6
+    addq.b  #1,d6
+    move.b  0(a5,d6.w),d6
+    lsl.w   #8,d6
+    move.b  0(a5,d7.w),d6
+    move.w  d6,d7
+    move.l  (sp)+,d6
+    rts
+
+; php_get: d7.b = 6502 P as PHP pushes it (B and bit 5 set)
+php_get:
+    moveq   #$30,d7
+    tst.b   d5
+    beq.s   .c
+    ori.b   #$01,d7
+.c:
+    tst.b   d4
+    bne.s   .z
+    ori.b   #$02,d7
+.z:
+    tst.w   d4
+    bpl.s   .n
+    ori.b   #$80,d7
+.n:
+    tst.b   d3
+    beq.s   .v
+    ori.b   #$40,d7
+.v:
+    or.b    {VAR_IFLAGS}(a6),d7
+    rts
+
+; plp_set: d7.b = 6502 P -> C, V, N/Z, I/D
+plp_set:
+    btst    #0,d7
+    sne     d5
+    btst    #6,d7
+    sne     d3
+    moveq   #1,d4
+    btst    #1,d7
+    beq.s   .z
+    moveq   #0,d4
+.z:
+    btst    #7,d7
+    beq.s   .n
+    ori.w   #$8000,d4
+.n:
+    andi.b  #$0C,d7
+    move.b  d7,{VAR_IFLAGS}(a6)
+    rts
+"""
