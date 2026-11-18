@@ -73,6 +73,12 @@ class AnalyzerTest(unittest.TestCase):
         self.assertEqual(an.bank_states[loc(self.lb, "after_t3")], {1, 2})
         self.assertEqual(an.flow_check[1], 0, an.flow_check[2])
 
+    def test_bank_choice_drops_banks_where_target_is_data(self):
+        an = self.an
+        self.assertIn((loc(self.lb, "h2x2"), ("b1", 0x8250)), an.effect_resolved)
+        self.assertEqual(an.dropped_banks[loc(self.lb, "h2x2")], [2])
+        self.assertNotIn(("b2", 0x8250), an.instrs)
+
     def test_tracer_records_mapped_bank(self):
         mapped = self.trace["mapped"]
         self.assertEqual(mapped[f"b3:{self.lb['call_b1']:04X}"], ["b1"])

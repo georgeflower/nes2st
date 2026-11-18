@@ -125,7 +125,8 @@ def build_rom():
     L("nmi_never"); op("JSR", "abs", 0x8456); op("RTI")   # NMI: any bank can be mapped
     # called from bank 1 and bank 2 code; its untaken call depends on the caller
     L("helper2"); op("LDA", "imm", 0); op("BNE", "rel", "h2x"); op("RTS")
-    L("h2x"); op("JSR", "abs", 0x8200); op("RTS")
+    L("h2x"); op("JSR", "abs", 0x8200)
+    L("h2x2"); op("JSR", "abs", 0x8250); op("RTS")   # $8250: code in bank 1, data in bank 2
     L("irq"); op("RTI")
     fixed = bytearray(a.assemble())
     fixed += bytes(0x4000 - len(fixed))
@@ -133,7 +134,7 @@ def build_rom():
                                   a.labels["reset"] & 0xFF, a.labels["reset"] >> 8,
                                   a.labels["irq"] & 0xFF, a.labels["irq"] >> 8))
 
-    def banked(ops):
+    def banked(ops, at_8250):
         b = Asm(0x8000)
         b.extern = a.labels
         for o in ops:
@@ -142,9 +143,10 @@ def build_rom():
         out += bytes(0x300 - len(out))
         for off in (0x123, 0x200, 0x2F0):
             out[off] = 0x60  # RTS at $8123, $8200, $82F0
+        out[0x250] = at_8250
         return bytes(out)
-    b1 = banked([("JSR", "abs", "helper2"), ("LDA", "imm", 0x11), ("STA", "zp", 0x14), ("RTS",)])
-    b2 = banked([("JSR", "abs", "helper2"), ("INC", "zp", 0x15), ("INC", "zp", 0x15), ("RTS",)])
+    b1 = banked([("JSR", "abs", "helper2"), ("LDA", "imm", 0x11), ("STA", "zp", 0x14), ("RTS",)], 0x60)
+    b2 = banked([("JSR", "abs", "helper2"), ("INC", "zp", 0x15), ("INC", "zp", 0x15), ("RTS",)], 0x02)
     rom = ines([bytes(16), b1, b2, bytes(fixed)], mapper=1)
     return rom, a.labels
 

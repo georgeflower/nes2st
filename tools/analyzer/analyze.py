@@ -123,6 +123,7 @@ class Analysis:
         self.bank_states = {}      # fixed-bank/RAM loc -> set of banks mapped at $8000
         self.flow_check = (0, 0, [])
         self.effect_resolved = []  # (site, target loc)
+        self.dropped_banks = {}    # site -> banks left out because the target is not code there
         self._window_banks()
         fw = ", ".join(f"${k:04X} = {('b%d' % v) if v is not None else 'switched'}"
                        for k, v in self.fixed.items())
@@ -371,6 +372,13 @@ class Analysis:
         still = []
         for site, addr, why in self.unresolved:
             banks = usable(site) if flow.free(site) else None
+            if banks is not None and len(banks) > 1:
+                # several banks reach here; keep those where the target is code
+                keep = {b for b in banks if self._plausible_code((f"b{b}", addr))}
+                dropped = banks - keep
+                if dropped:
+                    self.dropped_banks[site] = sorted(dropped)
+                banks = keep or None
             if banks is None:
                 still.append((site, addr, why))
                 continue
@@ -398,6 +406,38 @@ class Analysis:
                     self.entries[ents[i]].add("jump_table")
                     new.append(ents[i])
         return [l for l in new if l not in self._seen]
+
+    def _plausible_code(self, loc, limit=64):
+        """True if loc ran in the traces, or every path from it decodes
+        cleanly for `limit` instructions: no invalid byte, no BRK, no
+        unofficial opcode. Used to drop banks where the target is data."""
+        ins = self.instrs.get(loc)
+        if ins is not None and ins.traced:
+            return True
+        work, seen = [loc], set()
+        while work and len(seen) < limit:
+            l = work.pop()
+            if l in seen or not l[0].startswith("b"):
+                continue
+            seen.add(l)
+            i = self._peek(l)
+            if i is None or i.mn == "BRK" or (i.mn == "NOP" and i.opcode != 0xEA):
+                return False
+            if i.traced:
+                continue  # joins code that is known to run
+            nxt = (l[0], l[1] + i.length)
+            if i.mn in BRANCHES:
+                t = self.resolve(l, i.target())
+                work += [nxt] + ([t] if t and t[0] == l[0] else [])
+            elif i.mn in ("RTS", "RTI"):
+                continue
+            elif i.mn == "JMP":
+                t = self.resolve(l, i.target()) if i.mode == ABS else None
+                if t and t[0] == l[0]:
+                    work.append(t)
+            else:
+                work.append(nxt)
+        return True
 
     def _scan_table(self, site, jsr):
         """Words after a table-dispatch JSR. Stops at known code, at the
@@ -790,9 +830,17 @@ class Analysis:
             ins = self.instrs[loc]
             what = ins.text() if ins.mn != "JSR" or loc not in self.jump_tables else \
                 f"jump table after {ins.text()}"
-            P["bank_choice"].append(
-                f"{fmt_loc(loc)}: {what} runs with {fmt_banks(set(banks))} mapped, "
-                f"depending on the caller; the translator picks at run time")
+            msg = (f"{fmt_loc(loc)}: {what} runs with {fmt_banks(set(banks))} mapped, "
+                   f"depending on the caller; the translator picks at run time")
+            if loc in self.dropped_banks:
+                msg += (f" ({fmt_banks(set(self.dropped_banks[loc]))} left out: the target "
+                        f"there is data, not code)")
+            P["bank_choice"].append(msg)
+        for loc, t in self.effect_resolved:
+            if loc in self.dropped_banks:
+                P["effect_bank"].append(
+                    f"{fmt_loc(loc)}: also reached with {fmt_banks(set(self.dropped_banks[loc]))} "
+                    f"mapped, where the target is data, not code; left out")
         for s, regs in tr.get("mem_regions", {}).items():
             regs = set(regs)
             if len(regs) > 1 or regs & {"ppu", "apu", "exp"}:

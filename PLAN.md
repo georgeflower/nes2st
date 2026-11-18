@@ -83,6 +83,10 @@ random input, and later the play-through bot.
   counts as the routine's exit, since that code's RTS returns to the
   routine's caller with its own bank still mapped; a handler reached
   through a jump table exits on behalf of the routine that owns the table).
+- A call reached under several banks keeps only the banks where the target
+  is code (it ran, or every path from it decodes cleanly for 64
+  instructions). Banks where it is data are left out and listed; the
+  fallback interpreter covers them if they ever turn up.
 - The `LDA #n / JSR <switch>` rule reads back only past calls into banked
   code; a call to another fixed-bank routine stops it, since that routine
   may switch banks itself. Idle loops are left out
