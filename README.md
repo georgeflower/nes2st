@@ -65,7 +65,7 @@ Random buttons only reach the first few screens. To cover the whole game,
 record yourself playing it in FCEUX and use the movie as input:
 
 1. In FCEUX, load the same ROM file and set the region to match it
-   (NES > Emulation Speed is not needed; Config > Region > PAL for a PAL ROM).
+   (NES > Emulation > Region > PAL for a PAL ROM).
 2. File > Movie > Record Movie, "Record from: Power-On", save as e.g.
    `play1.fm2`. Play, then File > Movie > Stop Movie.
 3. Trace with it, and use the same movie on the bench:
