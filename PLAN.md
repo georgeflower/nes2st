@@ -260,8 +260,9 @@ straight into the "replace" back end.
 1. ~~Tracer~~ done.
 2. ~~Analyzer~~ done.
 3. Translate, run it on the PC under a 68000 emulator (Unicorn) and compare
-   RAM after every frame with the tracer's own 6502. Working on the test ROM
-   and random instruction tests; Zelda next.
+   RAM after every frame with the tracer's own 6502. Zelda matches for 3000
+   frames with three random-button runs. Still to do: longer runs with real
+   play (dungeons, deaths, saving), which reach the code no trace ran yet.
 4. All banks, interpreter fallback, MMC1. Game logic matches frame for frame.
 5. Generic PPU back end on Hatari: title screen and overworld, slowly.
 6. Replace back end with the native Zelda routines: full speed on a real
