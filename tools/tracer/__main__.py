@@ -12,6 +12,9 @@ Ctrl+C stops a run early and still saves what was traced.
 --input-offset N moves the input N frames later (negative: earlier), for
 when a movie's frames do not line up with the tracer's.
 
+--shots N saves a picture of the screen every N frames (PNG, in shots/ or
+--shots-dir), to see where the game is.
+
 Input script: one line per change, "<frame> <buttons>", buttons separated by
 '+' or spaces, '-' for none. The buttons are held until the next line.
 
@@ -29,6 +32,7 @@ import sys
 
 from .cpu6502 import IllegalOpcode
 from .movie import load_movie, MovieError
+from .screen import FrameState, render, write_png
 from .nes import BUTTONS, NES
 from .trace import Tracer, merge
 from ..progress import Log
@@ -132,6 +136,10 @@ def cmd_run(args):
              f"{args.frames / (50 if args.region == 'pal' else 60):.0f} s of game time). "
              f"Ctrl+C stops early and still saves the trace.")
 
+    if args.shots:
+        os.makedirs(args.shots_dir, exist_ok=True)
+        log.info(f"Saving a picture of the screen every {args.shots} frames in "
+                 f"{args.shots_dir}{os.sep}")
     nxt = next(events, None)
     held = 0
     prog = log.progress(args.frames, "frame")
@@ -144,7 +152,16 @@ def cmd_run(args):
                 held = nxt[1]
                 nxt = next(events, None)
                 log.detail(f"frame {f}: buttons {buttons_str(held)}")
+            shot = args.shots and f % args.shots == 0
+            if shot:
+                state = FrameState(nes)
+                nes.ppu.log = []
             nes.run_frame(held)
+            if shot:
+                path = os.path.join(args.shots_dir, f"frame{f:06d}.png")
+                write_png(path, render(state, nes.ppu.log), args.shot_scale)
+                nes.ppu.log = None
+                log.detail(f"frame {f}: picture saved to {path}")
             if log.verbose:
                 for region in tracer.executed.keys() - seen_regions:
                     seen_regions.add(region)
@@ -231,6 +248,10 @@ def main(argv=None):
     r.add_argument("--mash", type=int, metavar="SEED")
     r.add_argument("--out")
     r.add_argument("--merge-into")
+    r.add_argument("--shots", type=int, default=0, metavar="N",
+                   help="save a PNG of the screen every N frames")
+    r.add_argument("--shots-dir", default="shots", help="folder for the pictures")
+    r.add_argument("--shot-scale", type=int, default=2, help="pixel size (default 2)")
     r.add_argument("-v", "--verbose", action="store_true",
                    help="also log button changes and first code run in each bank")
     r.add_argument("-q", "--quiet", action="store_true", help="no progress output")

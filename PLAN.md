@@ -162,6 +162,11 @@ JMP ($0002)    →  word at $0002 into d7, jmp dispatch
   fallback interpreter for dispatch misses (the bench stops with the address
   instead).
 
+Tracer pictures (`--shots N`): the PPU state is copied at the start of a
+frame, scroll writes during the frame are logged by CPU cycle, and the frame
+is drawn line by line afterwards. Good enough to check where a trace is in
+the game; a first piece of the PPU work in step 5.
+
 ## 3b. Test bench (working on test programs)
 
 `tools/bench`: Unicorn runs the 68000 code, the tracer's NES runs the 6502

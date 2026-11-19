@@ -49,6 +49,11 @@ python -m tools.tracer stats trace.json
 - `--mash SEED` presses random buttons instead. Crude, but it gets through
   title screens.
 - `--region` is `pal` (default) or `ntsc`.
+- `--shots N` saves a picture of the screen every N frames, as PNG files in
+  `shots/` (or `--shots-dir`), named by frame number. Use it to see where
+  the game is, e.g. whether a movie stays in step. Scroll splits like Zelda's
+  status bar come out right; changes to graphics in the middle of a frame do
+  not. `--shot-scale` sets the pixel size (default 2).
 - While it runs it shows frames done, speed, time left and how many
   instructions have run so far. `-v` also logs button changes and the first
   time code runs in each bank or in RAM; `-q` turns all of it off.
@@ -71,7 +76,7 @@ record yourself playing it in FCEUX and use the movie as input:
 3. Trace with it, and use the same movie on the bench:
 
 ```
-python -m tools.tracer run GAME.nes --input play1.fm2 --out p1.json
+python -m tools.tracer run GAME.nes --input play1.fm2 --out p1.json --shots 250
 python -m tools.bench GAME.nes p1.json --input play1.fm2 --nmis 20000
 ```
 

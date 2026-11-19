@@ -204,6 +204,8 @@ class PPU:
         self.w = False
         self.buffer = 0
         self.open_bus = 0
+        self.fine_x = 0
+        self.log = None   # list of (cycle, reg, value) while a screenshot is taken
 
     def _nt_index(self, addr):
         addr &= 0x0FFF
@@ -245,6 +247,8 @@ class PPU:
 
     def read(self, reg):
         if reg == 2:
+            if self.log is not None:
+                self.log.append((self.nes.cpu.cycles, 2, None))
             v = (self.status & 0xE0) | (self.open_bus & 0x1F)
             self.status &= 0x7F
             self.w = False
@@ -266,6 +270,8 @@ class PPU:
 
     def write(self, reg, value):
         self.open_bus = value
+        if self.log is not None and reg in (0, 5, 6):
+            self.log.append((self.nes.cpu.cycles, reg, value))
         if reg == 0:
             was = self.ctrl & 0x80
             self.ctrl = value
@@ -282,6 +288,7 @@ class PPU:
         elif reg == 5:
             if not self.w:
                 self.t = (self.t & 0x7FE0) | (value >> 3)
+                self.fine_x = value & 7
             else:
                 self.t = (self.t & 0x0C1F) | ((value & 7) << 12) | ((value & 0xF8) << 2)
             self.w = not self.w
