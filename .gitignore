@@ -13,3 +13,7 @@ __pycache__/
 *.pyc
 z1.json
 z2.json
+bench.txt
+bench1.txt
+bench2.txt
+bench3.txt
