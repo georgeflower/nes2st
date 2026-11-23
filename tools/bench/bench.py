@@ -26,7 +26,7 @@ from tools.analyzer.analyze import Analysis, fmt_loc, parse_loc
 from tools.m68k.asm import assemble
 from tools.tracer.cpu6502 import TABLE
 from tools.tracer.nes import NES
-from tools.translator.runtime import HOOKS, VAR_BANK, VARS_SIZE
+from tools.translator.runtime import HOOKS, VAR_BANK, VAR_ICOUNT, VARS_SIZE
 from tools.translator.translate import Translator
 
 VARS = 0x010000
@@ -55,11 +55,18 @@ def hook_symbols():
     return syms
 
 
-def build(rom, trace, log=None):
+def build(rom, trace, log=None, omit_every=0):
     """Analysis + translation + assembly. Returns (analysis, translator,
-    code bytes, symbols)."""
+    code bytes, symbols). omit_every=N leaves every Nth instruction
+    untranslated, to test the interpreter."""
     an = Analysis(rom, trace, log=log).run()
-    tr = Translator(an, log=log)
+    omit = ()
+    if omit_every:
+        tr0 = Translator(an, log=log)
+        keep = set(tr0.poll_hook) | tr0.idle_before | tr0.idle_self
+        omit = [l for i, l in enumerate(sorted(an.instrs, key=Translator._sort_key))
+                if i % omit_every == 0 and l not in keep]
+    tr = Translator(an, log=log, omit=omit)
     src = tr.translate()
     code, syms = assemble(src, base=CODE, symbols=hook_symbols())
     tr.source = src
@@ -161,6 +168,7 @@ class Translated:
         self.stop = None
         self.in_nmi = False
         self.pad_log, self.pad_i = [], 0
+        self.interp_entries = {}
         self.phase = "render"   # "render" until the NMI, then "vblank"
         self.writer = {}
         uc = Uc(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN)
@@ -201,9 +209,18 @@ class Translated:
         reg(UC_M68K_REG_SR, 0x2700)
         reg(UC_M68K_REG_A7, STACK_TOP)
         self._set_bank()
-        self.pc = syms[self.entries["reset"]]
+        self.pc = self._entry("reset")
 
     # -- helpers -------------------------------------------------------------
+    def _entry(self, name):
+        """68000 address to start a handler at: its translation, or the
+        interpreter with the 6502 address in d7."""
+        label = self.entries[name]
+        if label in self.syms:
+            return self.syms[label]
+        self.uc.reg_write(UC_M68K_REG_D7, int(label.split("_")[1], 16))
+        return self.syms["interp"]
+
     def loc_of(self, addr):
         """6502 location of the translated code at a 68000 address."""
         i = bisect.bisect_right(self._lab_addr, addr) - 1
@@ -294,13 +311,18 @@ class Translated:
                 raise BenchError(f"the NMI handler waits ({name}); not supported")
             self.stop = name
             uc.emu_stop()
-        elif name == "hook_miss":
+        elif name == "hook_interp":
             bank = uc.mem_read(VARS + VAR_BANK, 1)[0]
-            raise BenchError(f"no translated code for ${d7 & 0xFFFF:04X} "
-                             f"(bank {bank} mapped at $8000), called from "
-                             f"{self.caller_loc(uc.reg_read(UC_M68K_REG_PC))}")
+            a = d7 & 0xFFFF
+            if a >= 0xC000:
+                loc = f"b{self.fixed}:{a:04X}"
+            elif a >= 0x8000:
+                loc = f"b{bank}:{a:04X}"
+            else:
+                loc = f"{'ram' if a < 0x2000 else 'wram'}:{a:04X}"
+            self.interp_entries[loc] = self.interp_entries.get(loc, 0) + 1
         elif name == "hook_untranslated":
-            raise BenchError(f"ran into ${d7 & 0xFFFF:04X}, which has no translation")
+            raise BenchError(f"the interpreter met an opcode it cannot run at ${d7 & 0xFFFF:04X}")
         elif name == "hook_brk":
             raise BenchError("BRK")
 
@@ -374,7 +396,7 @@ class Translated:
         self.phase = "vblank"
         self.in_nmi = True
         try:
-            self._emu(self.syms[self.entries["nmi"]], DONE)
+            self._emu(self._entry("nmi"), DONE)
         finally:
             self.in_nmi = False
         if uc.reg_read(UC_M68K_REG_PC) != DONE:
@@ -382,6 +404,9 @@ class Translated:
         uc.context_restore(ctx)
         self.io.ppu.status &= 0x3F
         self.nmi_count += 1
+
+    def interp_count(self):
+        return int.from_bytes(self.uc.mem_read(VARS + VAR_ICOUNT, 4), "big")
 
     def ram(self):
         return bytes(self.uc.mem_read(NES_RAM, 0x800)), bytes(self.uc.mem_read(NES_WRAM, 0x2000))
@@ -479,4 +504,6 @@ def run(rom, trace, nmis, buttons, region="pal", log=None, built=None):
         res.frame = ref.snaps[res.nmis][0] if res.nmis < len(ref.snaps) else None
     prog.done(res.nmis)
     res.translated = t
+    res.interp_entries = t.interp_entries
+    res.interp_count = t.interp_count()
     return res

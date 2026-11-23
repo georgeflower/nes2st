@@ -9,7 +9,7 @@ import unittest
 
 from tests.romgen import Asm, ines
 from tests.test_tracer import build_rom
-from tools.bench.bench import run
+from tools.bench.bench import run, build
 from tools.tracer.nes import NES
 from tools.tracer.trace import Tracer
 
@@ -246,6 +246,27 @@ class TranslatorTest(unittest.TestCase):
                 res = run(rom, trace_of(rom, 3), 2, lambda f: 0)
                 self.assertIsNone(res.error)
                 self.assertTrue(res.ok, f"seed {seed}:\n" + "\n".join(res.lines))
+
+    def test_interpreter_test_rom(self):
+        rom, _ = build_rom()
+        tr = trace_of(rom)
+        for n in (1, 2, 3):
+            with self.subTest(omit_every=n):
+                res = run(rom, tr, 8, lambda f: 0, built=build(rom, tr, omit_every=n))
+                self.assertIsNone(res.error)
+                self.assertTrue(res.ok, "\n".join(res.lines))
+                self.assertGreater(res.interp_count, 0)
+
+    def test_interpreter_random_instructions(self):
+        # everything but the busy-waits left to the interpreter
+        for seed in range(6):
+            with self.subTest(seed=seed):
+                rom = fuzz_rom(seed)
+                tr = trace_of(rom, 3)
+                res = run(rom, tr, 2, lambda f: 0, built=build(rom, tr, omit_every=1))
+                self.assertIsNone(res.error)
+                self.assertTrue(res.ok, f"seed {seed}:\n" + "\n".join(res.lines))
+                self.assertGreater(res.interp_count, 1000)
 
     def test_cli(self):
         rom, _ = build_rom()

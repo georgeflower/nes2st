@@ -157,10 +157,18 @@ JMP ($0002)    →  word at $0002 into d7, jmp dispatch
   through the dispatch table, keyed by (bank mapped now, address).
 - Busy-waits become hook calls: vblank wait, sprite 0 wait (set or clear),
   idle loops (JMP to itself, or waiting for a RAM flag the NMI changes).
+- Code with no translation (a dispatch miss, or a jump into code the traces
+  never found) goes to the fallback interpreter (`interp.py`): a 6502
+  interpreter in 68000 with the same register layout. It goes back to
+  translated code at the first JMP, JSR or branch whose target has a
+  dispatch entry (busy-wait loops get one, so their hooks still run). JSR
+  works as in translated code; a JSR to a routine that pulls its return
+  address (from the traces) becomes a jump, and an RTS the traces saw used
+  as a jump pulls the address. Each entry calls `hook_interp` with the
+  address, so the host can log what to trace next; VAR_ICOUNT counts the
+  instructions.
 - Not supported yet: 32 KB PRG switching (so not blargg's ROM), RTI used as
-  a jump, RTS used both as a return and a jump (both are reported), and a
-  fallback interpreter for dispatch misses (the bench stops with the address
-  instead).
+  a jump, RTS used both as a return and a jump (both are reported).
 
 Tracer pictures (`--shots N`): the PPU state is copied at the start of a
 frame, scroll writes during the frame are logged by CPU cycle, and the frame
@@ -187,6 +195,9 @@ code with the same buttons, and RAM is compared after every NMI.
   compared (the 68000 keeps return addresses on its own stack).
 - Both sides log the last writer of every RAM byte, so a difference names
   the 6502 instruction on each side.
+- `--omit-every N` leaves every Nth instruction untranslated, so the
+  interpreter runs it: a test of the interpreter on a real game. The tests
+  run the random instruction programs entirely through the interpreter.
 - Unicorn 2 aborts on the first instruction that reads the old flags (addx,
   btst) until SR has been written once; the bench writes SR at start.
 
@@ -196,9 +207,7 @@ was not possible in the build environment; the output is vasm-compatible.
 ## 4. Runtime
 
 - Done: dispatch (binary search over a sorted table), `mem_read`,
-  `mem_write`, `zp_ptr`, `php_get`, `plp_set`.
-- To do: a miss falls back to a small 6502 interpreter that logs the address
-  so the next build translates it.
+  `mem_write`, `zp_ptr`, `php_get`, `plp_set`, the fallback interpreter.
 - Mapper registers (MMC1's serial writes) update the current bank.
 - NMI runs from the ST VBL. PAL NES is 50 Hz like a PAL ST, so the pace
   matches.

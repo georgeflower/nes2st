@@ -58,6 +58,9 @@ def main(argv=None):
     ap.add_argument("--mash", type=int, metavar="SEED")
     ap.add_argument("--region", choices=["pal", "ntsc"], default="pal")
     ap.add_argument("--asm", help="also write the translated source here")
+    ap.add_argument("--omit-every", type=int, default=0, metavar="N",
+                    help="leave every Nth instruction untranslated, to test the "
+                         "fallback interpreter")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("-q", "--quiet", action="store_true")
     args = ap.parse_args(argv)
@@ -69,7 +72,7 @@ def main(argv=None):
     with open(args.rom, "rb") as f:
         rom = f.read()
     trace = load_traces(args.traces, log)
-    built = build(rom, trace, log=log)
+    built = build(rom, trace, log=log, omit_every=args.omit_every)
     if args.asm:
         d = os.path.dirname(args.asm)
         if d:
@@ -80,6 +83,15 @@ def main(argv=None):
     res = run(rom, trace, args.nmis, button_fn(args, log), region=args.region, log=log, built=built)
     for w in res.warnings[:20]:
         print(f"translator: {w}")
+    if res.interp_entries:
+        ents = sorted(res.interp_entries.items(), key=lambda kv: -kv[1])
+        print(f"The fallback interpreter ran {res.interp_count} 6502 instructions, "
+              f"entered at {len(ents)} place(s) with no translation:")
+        for loc, n in ents[:12]:
+            print(f"  {loc}  ({n}x)")
+        if len(ents) > 12:
+            print(f"  ... and {len(ents) - 12} more")
+        print("Trace play that reaches these places so the next build translates them.")
     if res.ok:
         print(f"All {res.nmis} NMIs match.")
         return 0

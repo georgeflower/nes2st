@@ -159,8 +159,18 @@ NES RAM differs after NMI 212 (6502 frame 214); 2 byte(s):
   $0412: 6502 $05 (last written by b5:9A10 ADC $0F), 68000 $06 (last written by b5:9A10)
 ```
 
-It also stops with a clear message when the 68000 side reaches code that was
-not translated or has no dispatch entry. The bench needs `pip install unicorn`.
+Code that has no translation (the traces never found it) is run by a
+fallback 6502 interpreter written in 68000, so the game carries on. The
+bench lists where that happened, so you know what to trace next:
+
+```
+The fallback interpreter ran 1834 6502 instructions, entered at 2 place(s) with no translation:
+  b4:9A20  (3x)
+  b7:F310  (1x)
+```
+
+`--omit-every N` leaves every Nth instruction untranslated on purpose, to
+test the interpreter. The bench needs `pip install unicorn`.
 
 ## On Windows (PowerShell)
 

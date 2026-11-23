@@ -22,6 +22,10 @@ Every hook keeps all registers except d7 (and a0 where noted).
 
 VAR_BANK = 0     # byte: PRG bank number mapped at $8000
 VAR_IFLAGS = 1   # byte: 6502 I and D flags ($04, $08) for PHP/PLP
+VAR_PC = 2       # word: 6502 PC while the fallback interpreter runs
+VAR_TMP = 4      # word: scratch for the runtime
+VAR_TMP2 = 6     # word: scratch for the runtime
+VAR_ICOUNT = 8   # long: instructions the interpreter has run
 VARS_SIZE = 16
 
 HOOKS = [
@@ -32,8 +36,8 @@ HOOKS = [
     "hook_vblank",    # a vblank busy-wait: d7.b = $2002 value that ends it
     "hook_s0_set",    # wait for sprite 0 hit: d7.b = $2002 value with bit 6 set
     "hook_s0_clear",  # wait for sprite 0 to clear: d7.b = value with bit 6 clear
-    "hook_miss",      # dispatch found no translated code: d7.w = address
-    "hook_untranslated",  # fell into code that was never translated
+    "hook_interp",    # the interpreter starts at d7.w (code with no translation)
+    "hook_untranslated",  # an opcode the interpreter cannot run: d7.w = address
     "hook_brk",       # BRK
 ]
 
@@ -44,15 +48,18 @@ KEY_WRAM = 0x41
 def runtime_source(fixed_bank):
     """Assembly for the runtime routines. `fixed_bank` is the PRG bank at
     $C000 (the dispatch key for addresses there)."""
+    from .interp import interp_source
     return f"""
 ; ---------------------------------------------------------------------------
 ; nes2st runtime
 ; ---------------------------------------------------------------------------
 
-; dispatch: jump to the translated code for 6502 address d7.w, using the
-; bank mapped at $8000 for $8000-$BFFF. Called with jsr (a call) or jmp.
-dispatch:
-    movem.l d4-d6/a1,-(sp)
+; find: look up 6502 address d7.w in a table of (key, code) pairs sorted by
+; key, a1 = the table (its entry count is the long word before it). The key
+; uses the bank mapped at $8000 for $8000-$BFFF. Returns d7.l = code
+; address or 0, with the flags set from it.
+find:
+    movem.l d4-d6/a0-a1,-(sp)
     andi.l  #$FFFF,d7
     cmpi.w  #$8000,d7
     bcs.s   .low
@@ -73,37 +80,52 @@ dispatch:
     swap    d6
     clr.w   d6
     or.l    d6,d7
-    lea     disp_table,a0
     moveq   #0,d5
-    move.w  #disp_count-1,d6
+    move.l  -4(a1),d6
+    subq.l  #1,d6
 .search:
-    cmp.w   d5,d6
+    cmp.l   d5,d6
     blt.s   .miss
-    move.w  d5,d4
-    add.w   d6,d4
-    lsr.w   #1,d4
-    movea.w d4,a1
-    adda.l  a1,a1
-    adda.l  a1,a1
-    adda.l  a1,a1
-    adda.l  a0,a1
-    cmp.l   (a1),d7
+    move.l  d5,d4
+    add.l   d6,d4
+    lsr.l   #1,d4
+    movea.l d4,a0
+    adda.l  a0,a0
+    adda.l  a0,a0
+    adda.l  a0,a0
+    adda.l  a1,a0
+    cmp.l   (a0),d7
     beq.s   .found
     blt.s   .lower
-    move.w  d4,d5
-    addq.w  #1,d5
+    move.l  d4,d5
+    addq.l  #1,d5
     bra.s   .search
 .lower:
-    move.w  d4,d6
-    subq.w  #1,d6
+    move.l  d4,d6
+    subq.l  #1,d6
     bra.s   .search
 .found:
-    move.l  4(a1),a0
-    movem.l (sp)+,d4-d6/a1
+    move.l  4(a0),d7
+    bra.s   .done
+.miss:
+    moveq   #0,d7
+.done:
+    movem.l (sp)+,d4-d6/a0-a1
+    tst.l   d7
+    rts
+
+; dispatch: jump to the translated code for 6502 address d7.w (called with
+; jsr or jmp). With no translation, the interpreter runs it.
+dispatch:
+    move.w  d7,{VAR_TMP}(a6)
+    lea     disp_table,a1
+    bsr.w   find
+    beq.s   .miss
+    movea.l d7,a0
     jmp     (a0)
 .miss:
-    movem.l (sp)+,d4-d6/a1
-    jmp     hook_miss
+    move.w  {VAR_TMP}(a6),d7
+    jmp     interp
 
 ; mem_read: d7.w = 6502 address -> d7.b (a0 used)
 mem_read:
@@ -213,4 +235,4 @@ plp_set:
     andi.b  #$0C,d7
     move.b  d7,{VAR_IFLAGS}(a6)
     rts
-"""
+""" + interp_source()

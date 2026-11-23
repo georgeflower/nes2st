@@ -44,8 +44,11 @@ def h16(v):
 
 
 class Translator:
-    def __init__(self, an, log=None):
+    def __init__(self, an, log=None, omit=()):
+        """omit: 6502 locations to leave untranslated (for testing the
+        interpreter)."""
         self.an = an
+        self.omit = set(omit)
         self.log = log or an.log
         if an.pair32:
             raise TranslateError("32 KB PRG switching is not supported yet")
@@ -56,7 +59,7 @@ class Translator:
         self.stored = 0
         self.warnings = []
         self.stubs = {}      # label -> 6502 address, for targets with no code
-        self.order = sorted(an.instrs, key=self._sort_key)
+        self.order = sorted((l for l in an.instrs if l not in self.omit), key=self._sort_key)
         self.mem_regions = {parse_loc(k): set(v)
                             for k, v in an.trace.get("mem_regions", {}).items()}
         self._preds()
@@ -112,8 +115,11 @@ class Translator:
             d |= {e for e in ents if e in an.instrs}
         for locs in an.site_banks.values():
             d |= {l for l in locs if l in an.instrs}
-        self.dispatch = d
+        # busy-wait loops, so the interpreter can get back to their hooks
+        d |= {l for l in self.poll_hook if l in an.instrs}
+        d |= {l for l in self.idle_before | self.idle_self if l in an.instrs}
         self.jump_targets = set(d)
+        self.dispatch = d - self.omit
 
     # -- helpers -------------------------------------------------------------
     def o(self, line):
@@ -124,7 +130,7 @@ class Translator:
         if loc is None:
             raise TranslateError("no target")
         name = loc_label(loc)
-        if loc not in self.an.instrs:
+        if loc not in self.an.instrs or loc in self.omit:
             self.stubs[name] = loc[1]
         return name
 
@@ -625,9 +631,7 @@ class Translator:
     def emit_rts(self, ins):
         an = self.an
         if ins.loc in self.rts_trick:
-            owners = an.member_of.get(ins.loc, set())
-            normal = [c for e in owners for c in an.callers.get(e, ()) if c not in an.dropped]
-            if normal:
+            if not self.rts_is_jump(ins.loc):
                 self.warn(ins.loc, "RTS is used both as a return and as a jump; "
                                    "translated as a return")
             else:
@@ -642,6 +646,13 @@ class Translator:
                 return
         self.o("addq.b #2,d6")
         self.o("rts")
+
+    def rts_is_jump(self, loc):
+        """An RTS the traces saw used as a jump, in code nobody calls with a
+        normal JSR (so it is never a plain return)."""
+        an = self.an
+        owners = an.member_of.get(loc, set())
+        return not [c for e in owners for c in an.callers.get(e, ()) if c not in an.dropped]
 
     def emit_rti(self, ins):
         if ins.loc in self.rti_trick:
@@ -719,11 +730,11 @@ class Translator:
             prev_ccr, prev_loc = ccr, l
             n_ok += 1
         prog.done(len(order))
-        out.append("\n; ---- code with no translation ----")
+        out.append("\n; ---- code with no translation: the interpreter runs it ----")
         for name, addr in sorted(self.stubs.items()):
             out.append(f"{name}:")
             self.o(f"move.w #{h16(addr)},d7")
-            self.o("jmp hook_untranslated")
+            self.o("jmp interp")
         self._emit_dispatch_table()
         return "\n".join(out) + "\n"
 
@@ -737,15 +748,31 @@ class Translator:
             k = int(r[1:])
         return (k << 16) | loc[1]
 
-    def _emit_dispatch_table(self):
-        ents = sorted((self.dispatch_key(l), loc_label(l)) for l in self.dispatch)
-        self.lines.append("\n; ---- dispatch table: (bank << 16 | address, code) ----")
+    def _table(self, name, locs, what, untranslated=()):
+        ents = sorted([(self.dispatch_key(l), loc_label(l)) for l in locs] +
+                      [(self.dispatch_key(l), "1") for l in untranslated])
+        self.lines.append(f"\n; ---- {what}: (bank << 16 | address, code) ----")
         self.lines.append("    even")
-        self.lines.append("disp_table:")
-        for k, name in ents:
-            self.o(f"dc.l ${k:06X},{name}")
-        self.lines.append(f"disp_count equ {len(ents)}")
-        self.n_dispatch = len(ents)
+        self.o(f"dc.l {len(ents)}")
+        self.lines.append(f"{name}:")
+        for k, label in ents:
+            self.o(f"dc.l ${k:06X},{label}")
+        return len(ents)
+
+    def _emit_dispatch_table(self):
+        self.n_dispatch = self._table("disp_table", self.dispatch, "dispatch table")
+        # routines that pull their own return address: the interpreter
+        # jumps to these instead of calling them
+        drop = set()
+        for l in self.an.dropped:
+            ins = self.an.instrs.get(l)
+            if ins is not None and ins.mn == "JSR":
+                drop |= set(self._targets(ins))
+        # code 1: no translation, the interpreter runs it as a jump
+        self._table("drop_table", drop & self.dispatch, "routines that pull their return "
+                    "address", untranslated=drop - self.dispatch)
+        self._table("rts_jump_table", (), "RTS used as a jump (code 1: a flag)",
+                    untranslated={l for l in self.rts_trick if self.rts_is_jump(l)})
 
     def entry_labels(self):
         """Labels of the reset, NMI and IRQ handlers."""
@@ -756,5 +783,5 @@ class Translator:
             addr = an.cart.prg[off] | (an.cart.prg[off + 1] << 8)
             loc = an.resolve((f"b{off // 0x4000}", vec), addr)
             if loc in an.instrs:
-                out[name] = loc_label(loc)
+                out[name] = loc_label(loc)   # may be left to the interpreter (omit)
         return out
