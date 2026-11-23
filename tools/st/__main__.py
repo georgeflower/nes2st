@@ -1,0 +1,159 @@
+"""nes2st ST builder: a NES game as an Atari ST program on a floppy image.
+
+  python -m tools.st GAME.nes trace.json [more.json ...]
+                     [--out-dir builds] [--check 150]
+
+Translates the game, adds the ST runtime (PPU, mapper, controls, drawing),
+and writes:
+
+  builds/ZN2A001.ST    a 720 KB floppy image with the program in AUTO, so it
+                       starts when the ST boots from it. Each build takes
+                       the next number (ZN2A002.ST, ...), or give --disk.
+  builds/ZELDA.PRG     the same program on its own (for Hatari's GEMDOS
+                       drive, or copying to a real disk)
+
+--check N first runs a test build of the program in Unicorn (no TOS) for N
+frames and saves pictures of the ST screen, to see that the game gets as
+far as its title screen before trying it in Hatari.
+
+Keys on the ST: arrows = d-pad, X or Control = A, Z, Space or Alternate
+= B, Tab = Select, Return = Start, Esc = quit. A joystick in port 1 works
+too (fire = A).
+"""
+
+import argparse
+import os
+import re
+import sys
+
+from tools.progress import Log
+from tools.translator.__main__ import load_traces
+
+from .build import build_program, translate, BuildError
+from .disk import make_disk, DiskError
+from .runtime_st import KEYS
+
+
+def next_disk_name(out_dir, prefix):
+    pat = re.compile(re.escape(prefix) + r"(\d{3})\.ST$", re.I)
+    n = 0
+    if os.path.isdir(out_dir):
+        for f in os.listdir(out_dir):
+            m = pat.match(f)
+            if m:
+                n = max(n, int(m.group(1)))
+    return f"{prefix}{n + 1:03d}.ST"
+
+
+def prg_name(rom_path, given):
+    if given:
+        name = given
+    else:
+        base = os.path.splitext(os.path.basename(rom_path))[0]
+        name = re.sub(r"[^A-Za-z0-9]", "", base)[:8] or "GAME"
+    name = name.upper()
+    if not name.endswith(".PRG"):
+        name = name[:8] + ".PRG"
+    return name
+
+
+def check_run(rom, translated, args, log):
+    from .harness import StHarness, HarnessError
+    from tools.tracer.__main__ import load_input
+    log.info(f"Check: running a test build for {args.check} frames in Unicorn")
+    prog = build_program(rom, log=log, top=args.top, test=True, translated=translated)
+    h = StHarness(prog)
+    events = []
+    if args.check_input:
+        events, _ = load_input(args.check_input, args.check_input_offset, "pal", log)
+    os.makedirs(args.shots_dir, exist_ok=True)
+    every = args.check_every or args.check
+    prog_ = log.progress(args.check, "frames")
+    held = 0
+    ei = 0
+    try:
+        for f in range(args.check):
+            while ei < len(events) and events[ei][0] <= f:
+                held = events[ei][1]
+                ei += 1
+            for bit, codes in KEYS.items():
+                h.press(codes[0], down=bool(held & bit))
+            h.run_frames(1)
+            prog_.update(f + 1)
+            if (f + 1) % every == 0 or f + 1 == args.check:
+                path = os.path.join(args.shots_dir, f"st_{f + 1:05d}.png")
+                h.save_png(path)
+                log.detail(f"Picture: {path}")
+    except HarnessError as e:
+        prog_.done(f)
+        h.save_png(os.path.join(args.shots_dir, "st_stopped.png"))
+        log.info(f"Check stopped at frame {f + 1}: {e}")
+        return False
+    prog_.done(args.check)
+    log.info(f"Check: {args.check} frames ran; pictures in {args.shots_dir}")
+    return True
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="python -m tools.st")
+    ap.add_argument("rom")
+    ap.add_argument("traces", nargs="+")
+    ap.add_argument("--out-dir", default="builds", help="where the disk and program go")
+    ap.add_argument("--disk", help="disk image name (default: next free PREFIX###.ST)")
+    ap.add_argument("--prefix", default="ZN2A", help="disk image name before the number")
+    ap.add_argument("--prg-name", help="program name on the disk (default: from the ROM name)")
+    ap.add_argument("--top", type=int, default=24,
+                    help="first NES line shown; the ST shows 200 of the 240 (default 24)")
+    ap.add_argument("--check", type=int, default=0, metavar="N",
+                    help="run a test build for N frames in Unicorn first, with pictures")
+    ap.add_argument("--check-every", type=int, default=0, metavar="N",
+                    help="a picture every N frames during --check (default: only the last)")
+    ap.add_argument("--check-input", help="buttons for --check: input script or .fm2 movie")
+    ap.add_argument("--check-input-offset", type=int, default=0, metavar="N")
+    ap.add_argument("--shots-dir", default="shots")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("-q", "--quiet", action="store_true")
+    args = ap.parse_args(argv)
+    log = Log(quiet=args.quiet, verbose=args.verbose)
+    for p in [args.rom] + args.traces + ([args.check_input] if args.check_input else []):
+        if not os.path.exists(p):
+            ap.exit(2, f"File not found: {p}\n")
+    with open(args.rom, "rb") as f:
+        rom = f.read()
+    trace = load_traces(args.traces, log)
+    try:
+        translated = translate(rom, trace, log)
+        if args.check and not check_run(rom, translated, args, log):
+            log.info("Building the disk anyway")
+        prog = build_program(rom, log=log, top=args.top, translated=translated)
+    except BuildError as e:
+        sys.exit(f"build failed: {e}")
+    i = prog.info
+    total = len(prog.text) + prog.bss_len
+    log.info(f"Program: {i['code'] // 1024} KB of 68000 code, {i['rom'] // 1024} KB of ROM, "
+             f"{i['bss'] // 1024} KB of work memory; {total // 1024} KB in all once loaded")
+    if total > 400 * 1024:
+        log.info("Note: that is more than the ~400 KB a 512 KB ST has free")
+    if i["untranslated_entries"]:
+        log.info(f"Note: {', '.join(i['untranslated_entries'])} handler starts in the interpreter")
+    name = prg_name(args.rom, args.prg_name)
+    data = prog.prg_bytes()
+    os.makedirs(args.out_dir, exist_ok=True)
+    disk = args.disk or next_disk_name(args.out_dir, args.prefix)
+    try:
+        img = make_disk({f"AUTO/{name}": data})
+    except DiskError as e:
+        sys.exit(f"disk image failed: {e}")
+    dpath = os.path.join(args.out_dir, disk)
+    with open(dpath, "wb") as f:
+        f.write(img)
+    ppath = os.path.join(args.out_dir, name)
+    with open(ppath, "wb") as f:
+        f.write(data)
+    log.info(f"Wrote {dpath} (AUTO\\{name}, {len(data) // 1024} KB) and {ppath}")
+    if not args.quiet:
+        print(f"took {log.elapsed():.1f} s")
+
+
+if __name__ == "__main__":
+    main()

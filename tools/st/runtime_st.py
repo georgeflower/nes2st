@@ -1,0 +1,1621 @@
+"""The Atari ST side of a translated game: start-up and shut-down, the
+hooks the translated code calls (PPU, mapper, controller, the frame waits),
+the renderer, the VBL and keyboard interrupts.
+
+The NES picture is drawn by the 68000 once per NES frame, into the hidden
+one of two screens, which the VBL interrupt then shows:
+
+- 320x200 low resolution, the 256 NES pixels in the middle (32 pixels of
+  border each side) and NES lines TOP..TOP+199.
+- Background colours use ST colour p*4+c for NES palette p, colour c, so
+  the bit planes come straight from the tile bytes: plane 0 = low byte,
+  plane 1 = high byte, planes 2 and 3 = (low | high) masked by the
+  palette's bits. Colour 0 is the NES backdrop.
+- ST colours 4, 8 and 12 hold sprite palette 0 (Link). The other sprite
+  palettes use the nearest of the 16 colours.
+- Sprites are drawn over the background (behind-background priority is
+  ignored for now), lowest number in front.
+
+Scroll: the scroll at the start of the frame is used down to the sprite 0
+split, the scroll written after the split from there on (Zelda's status
+bar).
+
+`test=True` makes a build for the Unicorn harness: no TOS calls or
+interrupts, and the VBL work is done in the frame wait.
+"""
+
+from tools.tracer.screen import NES_PALETTE
+
+SCREEN_BYTES = 32000
+STACK_SIZE = 8192
+
+KEYS = {  # NES button bit: ST scan codes
+    0x01: [0x2D, 0x1D],          # A: X, Control
+    0x02: [0x2C, 0x39, 0x38],    # B: Z, Space, Alternate
+    0x04: [0x0F, 0x36],          # Select: Tab, right Shift
+    0x08: [0x1C, 0x72],          # Start: Return, Enter
+    0x10: [0x48],                # Up
+    0x20: [0x50],                # Down
+    0x40: [0x4B],                # Left
+    0x80: [0x4D],                # Right
+}
+JOY = {0x10: 0, 0x20: 1, 0x40: 2, 0x80: 3, 0x01: 7}   # NES bit: IKBD joystick bit
+KEY_ESC = 0x01
+
+
+def bss_layout():
+    """(name, size, alignment) of everything that needs no space on disk."""
+    longs = ["tick", "last_tick", "pend_base", "old_vbl", "old_acia", "old_ssp", "old_sp",
+             "old_phys", "old_log", "scr_back", "scr_front", "rg_dest", "frames"]
+    words = ["ppu_t", "ppu_v", "top_t", "split_y", "v2006", "old_rez", "rg_v", "rg_y",
+             "rg_y1", "rg_key", "fatal_pc", "fatal_col"]
+    bytes_ = ["ppu_ctrl", "ppu_mask", "ppu_status", "ppu_oamaddr", "ppu_w", "ppu_finex",
+              "ppu_buf", "ppu_openbus", "pad_state", "pad_shift", "pad_strobe", "mmc1_shift",
+              "mmc1_ctrl", "mmc1_chr0", "mmc1_chr1", "mmc1_prg", "rmw2", "phase", "in_nmi",
+              "top_ctrl", "top_mask", "top_finex", "split_flag", "wrote2006", "flip_state",
+              "quit", "joy", "ikbd_left", "ikbd_kind", "rg_fx", "rg_ctrl", "cur_bank"]
+    out = [("vars", 16, 4), ("nes_ram", 0x800, 4), ("wram", 0x2000, 4), ("chr", 0x2000, 4),
+           ("ntram", 0x800, 4), ("oam", 256, 4), ("nes_pal", 32, 4), ("linebuf", 34 * 4, 4),
+           ("tiles", 34 * 6, 4), ("keys", 128, 4), ("pend_pal", 32, 4), ("old_pal", 32, 4),
+           ("spr_sel", 48, 4), ("nt_map", 8, 4)]
+    out += [(n, 4, 4) for n in longs] + [(n, 2, 2) for n in words] + [(n, 1, 1) for n in bytes_]
+    out += [(n, size, size) for n, size in sprite_bss()]
+    out += [("screens", 2 * SCREEN_BYTES + 256, 4), ("stack", STACK_SIZE, 4)]
+    return out
+
+
+def bss_symbols(start):
+    """Symbol -> address for a BSS starting at `start`; also bss_len."""
+    syms, a = {}, start
+    for name, size, align in bss_layout():
+        a = (a + align - 1) & ~(align - 1)
+        syms[name] = a
+        a += size
+    a = (a + 3) & ~3
+    syms["bss_longs"] = (a - start) // 4
+    syms["stack_top"] = syms["stack"] + STACK_SIZE
+    syms["bss_start"] = start
+    return syms, a - start
+
+
+def st_colour(nes):
+    """NES colour -> ST $0RGB with 3 bits a channel."""
+    rgb = NES_PALETTE[nes & 0x3F]
+    r, g, b = (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255
+    return ((r >> 5) << 8) | ((g >> 5) << 4) | (b >> 5)
+
+
+def _dc(kind, values, per_line=16):
+    out = []
+    for i in range(0, len(values), per_line):
+        out.append(f"    dc.{kind} " + ",".join(f"${v:X}" for v in values[i:i + per_line]))
+    return "\n".join(out)
+
+
+def tables():
+    rev = [int(f"{i:08b}"[::-1], 2) for i in range(256)]
+    rep = [i * 0x01010101 for i in range(256)]
+    sel = []
+    for s in range(16):
+        v = 0
+        for k in range(4):
+            v = (v << 8) | (0xFF if s >> k & 1 else 0)
+        sel.append(v)
+    ma = [((0xFF >> sh) & 0xFF) * 0x01010101 for sh in range(8)]
+    mb = [((0xFF << (8 - sh)) & 0xFF) * 0x01010101 for sh in range(8)]
+    m1 = [((0xFF << fx) & 0xFF) * 0x01010101 for fx in range(8)]
+    m2 = [((1 << fx) - 1) * 0x01010101 for fx in range(8)]
+    palmir = [i - 0x10 if i in (0x10, 0x14, 0x18, 0x1C) else i for i in range(32)]
+    return f"""
+; ---- tables ----------------------------------------------------------------
+st_rgb:                 ; NES colour -> ST colour
+{_dc("w", [st_colour(i) for i in range(64)])}
+rev_tab:                ; bit-reversed bytes (sprite horizontal flip)
+{_dc("b", rev)}
+rep_tab:                ; byte repeated into a long
+{_dc("l", rep, 8)}
+sel_tab:                ; colour 0-15 -> long with $FF in the byte of each set plane
+{_dc("l", sel, 8)}
+spr_ma:                 ; sprite shift: mask of the left byte's part
+{_dc("l", ma, 8)}
+spr_mb:                 ; ... and of the right byte's part
+{_dc("l", mb, 8)}
+bg_m1:                  ; background fine X: own byte's bits
+{_dc("l", m1, 8)}
+bg_m2:                  ; ... next byte's bits
+{_dc("l", m2, 8)}
+pal_mirror:             ; palette address -> palette byte ($10/$14/$18/$1C mirror $00...)
+{_dc("b", palmir)}
+pmask:                  ; attribute palette -> plane 2 and 3 masks
+    dc.b $00,$00,$FF,$00,$00,$FF,$FF,$FF
+    even
+"""
+
+
+class StSource:
+    def __init__(self, mapper, mapper_obj, chr_ram, prg_banks, fixed, entries, top=24,
+                 test=False):
+        self.mapper = mapper          # iNES mapper number
+        self.m = mapper_obj           # the tracer's mapper object, at power-on
+        self.chr_ram = chr_ram
+        self.prg_banks = prg_banks
+        self.fixed = fixed
+        self.entries = entries        # name -> (label or None, 6502 address)
+        self.top = top
+        self.test = test
+
+    # ------------------------------------------------------------------------
+    def entry(self, name, how):
+        label, addr = self.entries[name]
+        if label:
+            return f"    {how}     {label}"
+        return f"    move.w  #${addr:04X},d7\n    {how}     interp"
+
+    def source(self):
+        return "\n".join([self.system(), self.hooks(), self.ppu(), self.mapper_code(),
+                          self.frame(), self.render(), self.sprites(), self.interrupts(),
+                          tables()])
+
+    # ------------------------------------------------------------------------
+    def system(self):
+        m = self.m
+        bank0 = m.prg_offset(0x8000) // 0x4000
+        mir = {"a": (0, 0, 0, 0), "b": (0x400,) * 4, "v": (0, 0x400, 0, 0x400),
+               "h": (0, 0, 0x400, 0x400)}[m.mirroring]
+        mmc1 = ""
+        if self.mapper == 1:
+            mmc1 = f"""    move.b  #$10,mmc1_shift
+    move.b  #${m.control:02X},mmc1_ctrl"""
+        chr_copy = ""
+        if not self.chr_ram:
+            chr_copy = """    lea     chr_rom,a0
+    lea     chr,a1
+    move.w  #$7FF,d0
+.chr:
+    move.l  (a0)+,(a1)+
+    dbra    d0,.chr"""
+        if self.test:
+            os_in = """    bsr.w   clear_bss
+    lea     stack_top,sp"""
+            os_screen = ""
+            os_vectors = ""
+        else:
+            os_in = """    move.w  #2,-(sp)            ; Physbase
+    trap    #14
+    addq.l  #2,sp
+    move.l  d0,-(sp)
+    move.w  #3,-(sp)            ; Logbase
+    trap    #14
+    addq.l  #2,sp
+    move.l  d0,-(sp)
+    move.w  #4,-(sp)            ; Getrez
+    trap    #14
+    addq.l  #2,sp
+    move.w  d0,-(sp)
+    clr.l   -(sp)               ; Super(0)
+    move.w  #$20,-(sp)
+    trap    #1
+    addq.l  #6,sp
+    move.l  d0,a3               ; old supervisor stack
+    move.w  (sp)+,d3            ; rez
+    move.l  (sp)+,a4            ; logbase
+    move.l  (sp)+,a5            ; physbase
+    bsr.w   clear_bss
+    move.l  a3,old_ssp
+    move.l  sp,old_sp
+    move.w  d3,old_rez
+    move.l  a4,old_log
+    move.l  a5,old_phys
+    lea     stack_top,sp
+    lea     $ffff8240.w,a0
+    lea     old_pal,a1
+    moveq   #7,d0
+.savepal:
+    move.l  (a0)+,(a1)+
+    dbra    d0,.savepal"""
+            os_screen = """    clr.w   -(sp)               ; Setscreen(scr, scr, low res)
+    move.l  scr_front,-(sp)
+    move.l  scr_front,-(sp)
+    move.w  #5,-(sp)
+    trap    #14
+    lea     12(sp),sp
+    move.w  #37,-(sp)           ; Vsync
+    trap    #14
+    addq.l  #2,sp
+    lea     $ffff8240.w,a0
+    moveq   #15,d0
+.black:
+    clr.w   (a0)+
+    dbra    d0,.black"""
+            os_vectors = """    move.w  #$2700,sr
+    move.l  $70.w,old_vbl
+    move.l  $118.w,old_acia
+    move.l  #vbl,$70.w
+    move.l  #acia,$118.w
+    move.w  #$2300,sr
+    moveq   #$12,d0             ; mouse off
+    bsr.w   ikbd_send
+    moveq   #$14,d0             ; joystick events
+    bsr.w   ikbd_send"""
+        if self.test:
+            exit_ = """exit:
+test_exit:
+    nop
+    bra.s   test_exit"""
+        else:
+            exit_ = """exit:
+    move.w  #$2700,sr
+    move.l  old_vbl,$70.w
+    move.l  old_acia,$118.w
+    move.w  #$2300,sr
+    moveq   #$08,d0             ; mouse back on
+    bsr.w   ikbd_send
+    lea     old_pal,a0
+    lea     $ffff8240.w,a1
+    moveq   #7,d0
+.pal:
+    move.l  (a0)+,(a1)+
+    dbra    d0,.pal
+    move.l  old_sp,sp
+    move.w  old_rez,-(sp)
+    move.l  old_phys,-(sp)
+    move.l  old_log,-(sp)
+    move.w  #5,-(sp)
+    trap    #14
+    lea     12(sp),sp
+    move.l  old_ssp,-(sp)       ; back to user mode
+    move.w  #$20,-(sp)
+    trap    #1
+    addq.l  #6,sp
+    clr.w   -(sp)               ; Pterm0
+    trap    #1
+
+ikbd_send:                      ; d0.b -> keyboard processor
+.wt:
+    btst    #1,$fffffc00.w
+    beq.s   .wt
+    move.b  d0,$fffffc02.w
+    rts"""
+        return f"""; generated by nes2st (tools/st); do not edit
+; ---------------------------------------------------------------------------
+; start-up
+; ---------------------------------------------------------------------------
+start:
+{os_in}
+    move.l  #screens+255,d0
+    andi.l  #$FFFFFF00,d0
+    move.l  d0,scr_front
+    addi.l  #{SCREEN_BYTES},d0
+    move.l  d0,scr_back
+{os_screen}
+{chr_copy}
+{mmc1}
+    move.b  #{bank0},cur_bank
+    move.w  #${mir[0]:X},nt_map
+    move.w  #${mir[1]:X},nt_map+2
+    move.w  #${mir[2]:X},nt_map+4
+    move.w  #${mir[3]:X},nt_map+6
+    bsr.w   frame_start
+{os_vectors}
+    moveq   #0,d0
+    moveq   #0,d1
+    moveq   #0,d2
+    moveq   #0,d3
+    moveq   #0,d4
+    moveq   #0,d5
+    move.l  #$FD,d6
+    moveq   #0,d7
+    lea     nes_ram+$100,a2
+    lea     prg+{bank0 * 0x4000},a3
+    lea     wram,a4
+    lea     nes_ram,a5
+    lea     vars,a6
+    move.b  #{bank0},{0}(a6)
+    move.w  #$2300,sr
+{self.entry("reset", "jmp")}
+
+clear_bss:
+    lea     bss_start,a0
+    move.l  #bss_longs,d0
+.c:
+    clr.l   (a0)+
+    subq.l  #1,d0
+    bne.s   .c
+    rts
+
+{exit_}
+
+; a hook found something it cannot do: colour 0 shows which, Esc quits.
+; d7.w (the 6502 address, where there is one) is kept in fatal_pc.
+fatal:
+    move.w  d7,fatal_pc
+    move.w  d0,fatal_col
+    move.w  #$2300,sr
+.lp:
+    move.w  fatal_col,$ffff8240.w
+    tst.b   quit
+    beq.s   .lp
+    bra.w   exit
+"""
+
+    # ------------------------------------------------------------------------
+    def hooks(self):
+        return """
+; ---------------------------------------------------------------------------
+; hooks called by the translated code
+; ---------------------------------------------------------------------------
+hook_interp:
+    rts
+
+hook_untranslated:
+    move.w  #$700,d0            ; red
+    bra.w   fatal
+
+hook_brk:
+    move.w  #$707,d0            ; magenta
+    bra.w   fatal
+
+nmi_waits:
+    move.w  #$770,d0            ; yellow: the NMI handler waits for a frame
+    bra.w   fatal
+
+hook_idle:
+    tst.b   in_nmi
+    bne.s   nmi_waits
+    bra.w   frame_pass
+
+hook_vblank:
+    tst.b   in_nmi
+    bne.s   nmi_waits
+    bsr.w   frame_pass
+    move.b  #$80,d7
+    rts
+
+hook_s0_set:                    ; sprite 0 is hit: the split
+    sf      phase
+    move.b  #$40,d7
+    tst.b   split_flag
+    bne.s   .done
+    st      split_flag
+    sf      wrote2006
+    move.l  d6,-(sp)
+    moveq   #0,d6
+    move.b  oam,d6
+    addq.w  #2,d6
+    move.w  d6,split_y
+    move.l  (sp)+,d6
+.done:
+    rts
+
+hook_s0_clear:
+    tst.b   in_nmi
+    bne.s   .now
+    tst.b   phase
+    bne.s   .now
+    bsr.w   frame_pass
+.now:
+    sf      phase
+    clr.b   d7
+    rts
+"""
+
+    # ------------------------------------------------------------------------
+    def ppu(self):
+        chr_write = "" if self.chr_ram else """    cmpi.w  #$2000,d5
+    bcs.s   .w7i"""
+        return f"""
+; ---------------------------------------------------------------------------
+; PPU registers, controller, OAM DMA
+; ---------------------------------------------------------------------------
+
+; vram_ptr: d6.w = PPU address ($0000-$3FFF) -> a0 = its byte. Uses d6.
+vram_ptr:
+    cmpi.w  #$2000,d6
+    bcc.s   .nt
+    lea     chr,a0
+    adda.w  d6,a0
+    rts
+.nt:
+    cmpi.w  #$3F00,d6
+    bcc.s   .pal
+    move.l  d5,-(sp)
+    move.w  d6,d5
+    andi.w  #$3FF,d5
+    andi.w  #$C00,d6
+    lsr.w   #8,d6
+    lsr.w   #1,d6
+    lea     nt_map,a0
+    add.w   0(a0,d6.w),d5
+    lea     ntram,a0
+    adda.w  d5,a0
+    move.l  (sp)+,d5
+    rts
+.pal:
+    andi.w  #$1F,d6
+    lea     pal_mirror,a0
+    move.b  0(a0,d6.w),d6
+    lea     nes_pal,a0
+    adda.w  d6,a0
+    rts
+
+; v_inc: v += 1 or 32 after a $2007 access. Uses d6.
+v_inc:
+    move.w  ppu_v,d6
+    btst    #2,ppu_ctrl
+    beq.s   .one
+    addi.w  #31,d6
+.one:
+    addq.w  #1,d6
+    andi.w  #$7FFF,d6
+    move.w  d6,ppu_v
+    rts
+
+; io_read: a0.w = address -> d7.b
+io_read:
+    movem.l d6/a0,-(sp)
+    move.w  a0,d6
+    cmpi.w  #$4000,d6
+    bcc.w   .apu
+    andi.w  #7,d6
+    cmpi.b  #2,d6
+    beq.s   .r2
+    cmpi.b  #4,d6
+    beq.s   .r4
+    cmpi.b  #7,d6
+    beq.s   .r7
+    move.b  ppu_openbus,d7
+    bra.w   .out
+.r2:
+    move.b  ppu_status,d7
+    andi.b  #$E0,d7
+    move.b  ppu_openbus,d6
+    andi.b  #$1F,d6
+    or.b    d6,d7
+    bclr    #7,ppu_status
+    sf      ppu_w
+    move.b  d7,ppu_openbus
+    bra.w   .out
+.r4:
+    moveq   #0,d6
+    move.b  ppu_oamaddr,d6
+    lea     oam,a0
+    move.b  0(a0,d6.w),d7
+    bra.w   .out
+.r7:
+    move.w  ppu_v,d6
+    andi.w  #$3FFF,d6
+    cmpi.w  #$3F00,d6
+    bcc.s   .r7p
+    move.b  ppu_buf,d7
+    bsr.w   vram_ptr
+    move.b  (a0),ppu_buf
+    bra.s   .r7i
+.r7p:
+    bsr.w   vram_ptr
+    move.b  (a0),d7
+    move.w  ppu_v,d6
+    andi.w  #$3FFF,d6
+    subi.w  #$1000,d6
+    bsr.w   vram_ptr
+    move.b  (a0),ppu_buf
+.r7i:
+    bsr.w   v_inc
+    bra.s   .out
+.apu:
+    cmpi.w  #$4016,d6
+    bne.s   .n16
+    tst.b   pad_strobe
+    beq.s   .ns
+    move.b  pad_state,pad_shift
+.ns:
+    move.b  pad_shift,d6
+    move.b  d6,d7
+    andi.b  #1,d7
+    ori.b   #$40,d7
+    lsr.b   #1,d6
+    ori.b   #$80,d6
+    move.b  d6,pad_shift
+    bra.s   .out
+.n16:
+    cmpi.w  #$4017,d6
+    bne.s   .zero
+    move.b  #$40,d7
+    bra.s   .out
+.zero:
+    clr.b   d7
+.out:
+    movem.l (sp)+,d6/a0
+    rts
+
+; io_write: a0.w = address, d7.b = value. A mapper write sets a3.
+io_write_rmw2:
+    st      rmw2
+    bsr.s   io_write
+    sf      rmw2
+    rts
+
+io_write:
+    movem.l d5-d6/a0-a1,-(sp)
+    move.w  a0,d6
+    cmpi.w  #$8000,d6
+    bcc.w   mapper_write
+    cmpi.w  #$4000,d6
+    bcc.w   .apu
+    andi.w  #7,d6
+    move.b  d7,ppu_openbus
+    tst.b   d6
+    beq.s   .w0
+    cmpi.b  #1,d6
+    beq.s   .w1
+    cmpi.b  #3,d6
+    beq.s   .w3
+    cmpi.b  #4,d6
+    beq.s   .w4
+    cmpi.b  #5,d6
+    beq.s   .w5
+    cmpi.b  #6,d6
+    beq.w   .w6
+    cmpi.b  #7,d6
+    beq.w   .w7
+    bra.w   .out
+.w0:
+    move.b  d7,ppu_ctrl
+    moveq   #3,d5
+    and.b   d7,d5
+    lsl.w   #8,d5
+    lsl.w   #2,d5
+    move.w  ppu_t,d6
+    andi.w  #$73FF,d6
+    or.w    d5,d6
+    move.w  d6,ppu_t
+    bra.w   .out
+.w1:
+    move.b  d7,ppu_mask
+    bra.w   .out
+.w3:
+    move.b  d7,ppu_oamaddr
+    bra.w   .out
+.w4:
+    moveq   #0,d6
+    move.b  ppu_oamaddr,d6
+    lea     oam,a0
+    move.b  d7,0(a0,d6.w)
+    addq.b  #1,ppu_oamaddr
+    bra.w   .out
+.w5:
+    tst.b   ppu_w
+    bne.s   .w5b
+    moveq   #0,d5
+    move.b  d7,d5
+    lsr.b   #3,d5
+    move.w  ppu_t,d6
+    andi.w  #$7FE0,d6
+    or.w    d5,d6
+    move.w  d6,ppu_t
+    moveq   #7,d5
+    and.b   d7,d5
+    move.b  d5,ppu_finex
+    st      ppu_w
+    bra.w   .out
+.w5b:
+    moveq   #7,d5
+    and.b   d7,d5
+    ror.w   #4,d5
+    moveq   #0,d6
+    move.b  d7,d6
+    andi.b  #$F8,d6
+    lsl.w   #2,d6
+    or.w    d6,d5
+    move.w  ppu_t,d6
+    andi.w  #$0C1F,d6
+    or.w    d5,d6
+    move.w  d6,ppu_t
+    sf      ppu_w
+    bra.w   .out
+.w6:
+    tst.b   ppu_w
+    bne.s   .w6b
+    moveq   #$3F,d5
+    and.b   d7,d5
+    lsl.w   #8,d5
+    move.w  ppu_t,d6
+    andi.w  #$00FF,d6
+    or.w    d5,d6
+    move.w  d6,ppu_t
+    st      ppu_w
+    bra.w   .out
+.w6b:
+    move.w  ppu_t,d6
+    andi.w  #$7F00,d6
+    move.b  d7,d6
+    move.w  d6,ppu_t
+    move.w  d6,ppu_v
+    sf      ppu_w
+    tst.b   split_flag
+    beq.w   .out
+    st      wrote2006
+    move.w  d6,v2006
+    bra.w   .out
+.w7:
+    move.w  ppu_v,d6
+    andi.w  #$3FFF,d6
+    move.w  d6,d5
+    bsr.w   vram_ptr
+    cmpi.w  #$3F00,d5
+    bcs.s   .w7n
+    move.b  d7,d5
+    andi.b  #$3F,d5
+    move.b  d5,(a0)
+    bra.s   .w7i
+.w7n:
+{chr_write}
+    move.b  d7,(a0)
+.w7i:
+    bsr.w   v_inc
+    bra.w   .out
+.apu:
+    cmpi.w  #$4014,d6
+    beq.s   .dma
+    cmpi.w  #$4016,d6
+    bne.w   .out
+    moveq   #1,d5
+    and.b   d7,d5
+    move.b  d5,pad_strobe
+    beq.w   .out
+    move.b  pad_state,pad_shift
+    bra.w   .out
+.dma:                           ; OAM DMA from page d7
+    moveq   #0,d6
+    move.b  d7,d6
+    cmpi.b  #$20,d6
+    bcs.s   .dram
+    cmpi.b  #$60,d6
+    bcs.w   .out
+    cmpi.b  #$80,d6
+    bcs.s   .dwram
+    cmpi.b  #$C0,d6
+    bcs.s   .dsw
+    subi.b  #$C0,d6
+    lsl.w   #8,d6
+    lea     prg+{self.fixed * 0x4000},a0
+    adda.w  d6,a0
+    bra.s   .dcopy
+.dsw:
+    subi.b  #$80,d6
+    lsl.w   #8,d6
+    lea     0(a3,d6.w),a0
+    bra.s   .dcopy
+.dwram:
+    subi.b  #$60,d6
+    lsl.w   #8,d6
+    lea     0(a4,d6.w),a0
+    bra.s   .dcopy
+.dram:
+    andi.b  #7,d6
+    lsl.w   #8,d6
+    lea     0(a5,d6.w),a0
+.dcopy:
+    lea     oam,a1
+    moveq   #0,d5
+    move.b  ppu_oamaddr,d5
+    move.w  #255,d6
+.dl:
+    move.b  (a0)+,0(a1,d5.w)
+    addq.b  #1,d5
+    dbra    d6,.dl
+.out:
+    movem.l (sp)+,d5-d6/a0-a1
+    rts
+"""
+
+    # ------------------------------------------------------------------------
+    def mapper_code(self):
+        nmask = self.prg_banks - 1
+        tail = f"""
+; set_bank: d6.b = 16 KB bank at $8000 -> a3, VARS
+set_bank:
+    andi.w  #{nmask},d6
+    move.b  d6,cur_bank
+    move.b  d6,0(a6)
+    ext.l   d6
+    lsl.l   #8,d6
+    lsl.l   #6,d6
+    lea     prg,a3
+    adda.l  d6,a3
+    rts
+
+; set_mirroring: d6.b = MMC1 mirroring (0 one-screen A, 1 B, 2 vertical, 3 horizontal)
+set_mirroring:
+    andi.w  #3,d6
+    lsl.w   #3,d6
+    lea     mir_tab,a0
+    adda.w  d6,a0
+    move.l  (a0)+,nt_map
+    move.l  (a0),nt_map+4
+    rts
+mir_tab:
+    dc.w 0,0,0,0, $400,$400,$400,$400, 0,$400,0,$400, 0,0,$400,$400
+"""
+        if self.mapper == 1:
+            body = """mapper_write:
+    tst.b   rmw2
+    bne.w   .out
+    btst    #7,d7
+    beq.s   .bit
+    move.b  #$10,mmc1_shift
+    ori.b   #$0C,mmc1_ctrl
+    bra.s   .apply
+.bit:
+    move.b  mmc1_shift,d5
+    moveq   #1,d6
+    and.b   d5,d6
+    lsr.b   #1,d5
+    btst    #0,d7
+    beq.s   .z
+    ori.b   #$10,d5
+.z:
+    tst.b   d6
+    bne.s   .full
+    move.b  d5,mmc1_shift
+    bra.w   .out
+.full:
+    move.b  #$10,mmc1_shift
+    move.w  a0,d6
+    rol.w   #3,d6
+    andi.w  #3,d6
+    beq.s   .r0
+    cmpi.b  #1,d6
+    beq.s   .r1
+    cmpi.b  #2,d6
+    beq.s   .r2
+    move.b  d5,mmc1_prg
+    bra.s   .apply
+.r0:
+    move.b  d5,mmc1_ctrl
+    bra.s   .apply
+.r1:
+    move.b  d5,mmc1_chr0
+    bra.s   .apply
+.r2:
+    move.b  d5,mmc1_chr1
+.apply:
+    move.b  mmc1_ctrl,d6
+    bsr.w   set_mirroring
+    move.b  mmc1_ctrl,d5
+    lsr.b   #2,d5
+    andi.b  #3,d5
+    move.b  mmc1_prg,d6
+    andi.b  #$0F,d6
+    cmpi.b  #2,d5
+    bcs.s   .m32
+    bne.s   .set
+    moveq   #0,d6               ; mode 2: first bank at $8000
+    bra.s   .set
+.m32:
+    andi.b  #$0E,d6             ; 32 KB mode
+.set:
+    bsr.w   set_bank
+.out:
+    movem.l (sp)+,d5-d6/a0-a1
+    rts
+"""
+        elif self.mapper == 2:
+            body = """mapper_write:
+    move.b  d7,d6
+    bsr.w   set_bank
+    movem.l (sp)+,d5-d6/a0-a1
+    rts
+"""
+        elif self.mapper == 7:
+            body = """mapper_write:
+    moveq   #0,d6
+    btst    #4,d7
+    beq.s   .a
+    moveq   #1,d6
+.a:
+    bsr.w   set_mirroring
+    move.b  d7,d6
+    andi.b  #7,d6
+    add.b   d6,d6
+    bsr.w   set_bank
+    movem.l (sp)+,d5-d6/a0-a1
+    rts
+"""
+        else:   # NROM, CNROM (CHR banks are not handled)
+            body = """mapper_write:
+    movem.l (sp)+,d5-d6/a0-a1
+    rts
+"""
+        return "\n; ---------------------------------------------------------------------------\n" \
+               "; mapper\n; ---------------------------------------------------------------------------\n" \
+               + body + tail
+
+    # ------------------------------------------------------------------------
+    def frame(self):
+        pad = ["read_pad:", "    moveq   #0,d0", "    lea     keys,a0"]
+        for bit, codes in KEYS.items():
+            n = (bit).bit_length() - 1
+            for c in codes:
+                pad += [f"    tst.b   ${c:02X}(a0)", f"    beq.s   .k{n}_{c:02X}",
+                        f"    bset    #{n},d0", f".k{n}_{c:02X}:"]
+        pad += ["    move.b  joy,d1"]
+        for bit, jb in JOY.items():
+            n = bit.bit_length() - 1
+            pad += [f"    btst    #{jb},d1", f"    beq.s   .j{n}", f"    bset    #{n},d0", f".j{n}:"]
+        pad += ["    move.b  d0,pad_state", "    rts"]
+        if self.test:
+            wait = """wait_tick:
+    addq.l  #1,tick
+    bsr.w   vbl_work
+    bsr.w   vbl_work
+test_frame:
+    nop
+    move.l  tick,last_tick
+    rts"""
+        else:
+            wait = """wait_tick:
+.wt:
+    tst.b   quit
+    bne.w   exit
+    move.l  tick,d0
+    cmp.l   last_tick,d0
+    beq.s   .wt
+    move.l  d0,last_tick
+    rts"""
+        return f"""
+; ---------------------------------------------------------------------------
+; frames
+; ---------------------------------------------------------------------------
+
+; frame_pass: the main thread waits for the next frame. Draws the frame
+; that ended, waits for the VBL, reads the controls and runs the NMI
+; handler if it is on. All registers kept.
+frame_pass:
+    movem.l d0-d7/a0-a6,-(sp)
+    bsr.w   render_frame
+    bsr.w   wait_tick
+    bsr.w   read_pad
+    addq.l  #1,frames
+    btst    #7,ppu_ctrl
+    beq.s   .nonmi
+    bset    #7,ppu_status
+    st      phase
+    st      in_nmi
+    movem.l (sp),d0-d7/a0-a6
+    subq.b  #3,d6
+{self.entry("nmi", "jsr")}
+    sf      in_nmi
+    andi.b  #$3F,ppu_status
+.nonmi:
+    bsr.w   frame_start
+    st      phase
+    movem.l (sp)+,d0-d7/a0-a6
+    rts
+
+; frame_start: the scroll the next frame starts with
+frame_start:
+    move.b  ppu_ctrl,top_ctrl
+    move.b  ppu_mask,top_mask
+    move.b  ppu_finex,top_finex
+    move.w  ppu_t,top_t
+    sf      split_flag
+    sf      wrote2006
+    rts
+
+{wait}
+
+{chr(10).join(pad)}
+"""
+
+    # ------------------------------------------------------------------------
+    def render(self):
+        top = self.top
+        return f"""
+; ---------------------------------------------------------------------------
+; drawing the background
+; ---------------------------------------------------------------------------
+TOP     equ {top}
+
+render_frame:
+.wf:
+    tst.b   flip_state          ; the back screen may still be on show
+    bne.s   .wf
+    bsr.w   build_palette
+    btst    #3,top_mask
+    beq.w   .nobg
+    tst.b   split_flag
+    beq.w   .whole
+    move.w  split_y,d0
+    cmpi.w  #240,d0
+    bcc.w   .whole
+    ; top part: frame-start scroll
+    move.w  top_t,rg_v
+    clr.w   rg_y
+    move.w  d0,rg_y1
+    move.b  top_finex,rg_fx
+    move.b  top_ctrl,rg_ctrl
+    bsr.w   bg_region
+    ; bottom part: the scroll written after the split
+    move.w  split_y,d1
+    tst.b   wrote2006
+    beq.s   .cont
+    move.w  v2006,d4
+    bra.s   .hor
+.cont:
+    move.w  top_t,d4
+    subq.w  #1,d1
+.adv:
+    bsr.w   inc_y
+    dbra    d1,.adv
+.hor:
+    andi.w  #$7BE0,d4
+    move.w  ppu_t,d0
+    andi.w  #$041F,d0
+    or.w    d0,d4
+    move.w  d4,rg_v
+    move.w  split_y,rg_y
+    move.w  #240,rg_y1
+    move.b  ppu_finex,rg_fx
+    move.b  ppu_ctrl,rg_ctrl
+    bsr.w   bg_region
+    bra.s   .spr
+.whole:
+    move.w  top_t,rg_v
+    clr.w   rg_y
+    move.w  #240,rg_y1
+    move.b  top_finex,rg_fx
+    move.b  top_ctrl,rg_ctrl
+    bsr.w   bg_region
+    bra.s   .spr
+.nobg:
+    bsr.w   clear_nes
+.spr:
+    btst    #4,top_mask
+    beq.s   .show
+    bsr.w   draw_sprites
+.show:
+    move.l  scr_back,d0
+    move.l  scr_front,scr_back
+    move.l  d0,scr_front
+    move.l  d0,pend_base
+    move.b  #2,flip_state
+    rts
+
+; clear_nes: the NES part of the back screen to colour 0
+clear_nes:
+    move.l  scr_back,a0
+    lea     16(a0),a0
+    move.w  #199,d1
+    moveq   #0,d0
+.lp:
+    moveq   #31,d2
+.c:
+    move.l  d0,(a0)+
+    dbra    d2,.c
+    lea     32(a0),a0
+    dbra    d1,.lp
+    rts
+
+; inc_y: d4.w = v, moved down one line as the PPU does. Uses d0.
+inc_y:
+    move.w  d4,d0
+    andi.w  #$7000,d0
+    cmpi.w  #$7000,d0
+    beq.s   .cy
+    addi.w  #$1000,d4
+    rts
+.cy:
+    andi.w  #$0FFF,d4
+    move.w  d4,d0
+    andi.w  #$03E0,d0
+    cmpi.w  #$03A0,d0           ; coarse y 29: into the other nametable
+    beq.s   .wrap
+    cmpi.w  #$03E0,d0           ; 31: wraps in the same one
+    beq.s   .w31
+    addi.w  #$20,d4
+    rts
+.wrap:
+    andi.w  #$7C1F,d4
+    eori.w  #$0800,d4
+    rts
+.w31:
+    andi.w  #$7C1F,d4
+    rts
+
+; bg_region: NES lines rg_y..rg_y1-1 starting with v = rg_v, fine x rg_fx,
+; pattern table from rg_ctrl
+bg_region:
+    move.w  #$FFFF,rg_key
+    move.w  rg_v,d4
+    move.w  rg_y,d1
+.skip:                          ; lines above the ST screen
+    cmpi.w  #TOP,d1
+    bcc.s   .vis
+    cmp.w   rg_y1,d1
+    bcc.w   .done
+    bsr.w   inc_y
+    addq.w  #1,d1
+    bra.s   .skip
+.vis:
+    move.w  rg_y1,d0
+    cmpi.w  #TOP+200,d0
+    bls.s   .lim
+    move.w  #TOP+200,rg_y1
+.lim:
+    move.w  d4,rg_v
+    move.w  d1,rg_y
+.line:
+    move.w  rg_y,d1
+    cmp.w   rg_y1,d1
+    bcc.w   .done
+    subi.w  #TOP,d1
+    mulu    #160,d1
+    move.l  scr_back,a2
+    adda.l  d1,a2
+    lea     16(a2),a2
+    move.l  a2,rg_dest
+    move.w  rg_v,d4
+    move.w  d4,d0
+    andi.w  #$0FFF,d0
+    cmp.w   rg_key,d0
+    beq.s   .same
+    move.w  d0,rg_key
+    bsr.w   build_tiles
+.same:
+    move.w  rg_v,d5
+    rol.w   #4,d5
+    andi.w  #7,d5               ; fine y
+    move.l  rg_dest,a2
+    tst.b   rg_fx
+    bne.s   .fx
+    bsr.w   line_fx0
+    bra.s   .next
+.fx:
+    bsr.w   line_fx
+.next:
+    move.w  rg_v,d4
+    bsr.w   inc_y
+    move.w  d4,rg_v
+    addq.w  #1,rg_y
+    bra.w   .line
+.done:
+    rts
+
+; build_tiles: the 33 tiles of the row v (d4) points at, as
+; (pattern address, plane 2 mask, plane 3 mask)
+build_tiles:
+    lea     tiles,a3
+    lea     nt_map,a1
+    lea     ntram,a4
+    lea     chr,a2
+    btst    #4,rg_ctrl
+    beq.s   .b0
+    lea     $1000(a2),a2
+.b0:
+    move.w  d4,d0
+    lsr.w   #5,d0
+    andi.w  #31,d0              ; coarse y
+    moveq   #31,d1
+    and.w   d4,d1               ; coarse x
+    move.w  d4,d2
+    lsr.w   #8,d2
+    lsr.w   #2,d2
+    andi.w  #3,d2               ; nametable
+    moveq   #32,d7
+    cmpi.w  #30,d0
+    bcc.s   .blank
+    move.w  d0,d3
+    lsl.w   #5,d3               ; cy*32
+    move.w  d0,d5
+    lsr.w   #2,d5
+    lsl.w   #3,d5
+    addi.w  #$3C0,d5            ; attribute row
+    move.w  d0,d6
+    andi.w  #2,d6
+    add.w   d6,d6               ; attribute shift, y part
+    lea     pmask,a6
+.lp:
+    move.w  d2,d0
+    add.w   d0,d0
+    move.w  0(a1,d0.w),d0
+    lea     0(a4,d0.w),a0       ; this nametable
+    move.w  d3,d0
+    add.w   d1,d0
+    moveq   #0,d4
+    move.b  0(a0,d0.w),d4       ; tile
+    lsl.w   #4,d4
+    lea     0(a2,d4.w),a5
+    move.l  a5,(a3)+
+    move.w  d1,d0
+    lsr.w   #2,d0
+    add.w   d5,d0
+    move.b  0(a0,d0.w),d4       ; attribute byte
+    move.w  d1,d0
+    andi.w  #2,d0
+    or.w    d6,d0
+    lsr.b   d0,d4
+    andi.w  #3,d4
+    add.w   d4,d4
+    move.w  0(a6,d4.w),(a3)+
+    addq.w  #1,d1
+    cmpi.w  #32,d1
+    bne.s   .n
+    moveq   #0,d1
+    eori.w  #1,d2
+.n:
+    dbra    d7,.lp
+    rts
+.blank:                         ; rows 30 and 31 (attribute bytes): tile 0
+    move.l  a2,(a3)+
+    clr.w   (a3)+
+    dbra    d7,.blank
+    rts
+
+; line_fx0: one line with no fine x scroll. a2 = screen, d5 = fine y
+line_fx0:
+    lea     tiles,a3
+    moveq   #15,d7
+.t:
+    move.l  (a3)+,a0
+    move.b  (a3)+,d2
+    move.b  (a3)+,d3
+    move.b  0(a0,d5.w),d0
+    move.b  8(a0,d5.w),d1
+    move.b  d0,(a2)
+    move.b  d1,2(a2)
+    or.b    d1,d0
+    move.b  d0,d1
+    and.b   d2,d1
+    move.b  d1,4(a2)
+    and.b   d3,d0
+    move.b  d0,6(a2)
+    move.l  (a3)+,a0
+    move.b  (a3)+,d2
+    move.b  (a3)+,d3
+    move.b  0(a0,d5.w),d0
+    move.b  8(a0,d5.w),d1
+    move.b  d0,1(a2)
+    move.b  d1,3(a2)
+    or.b    d1,d0
+    move.b  d0,d1
+    and.b   d2,d1
+    move.b  d1,5(a2)
+    and.b   d3,d0
+    move.b  d0,7(a2)
+    addq.l  #8,a2
+    dbra    d7,.t
+    rts
+
+; line_fx: one line with fine x scroll rg_fx. a2 = screen, d5 = fine y
+line_fx:
+    lea     tiles,a3
+    lea     linebuf,a1
+    moveq   #32,d7
+.bld:                             ; 33 tiles as longs: planes 0-3
+    move.l  (a3)+,a0
+    move.b  (a3)+,d2
+    move.b  (a3)+,d3
+    move.b  0(a0,d5.w),d0
+    move.b  8(a0,d5.w),d1
+    move.b  d0,d4
+    lsl.w   #8,d4
+    move.b  d1,d4
+    swap    d4
+    or.b    d1,d0
+    and.b   d0,d2
+    and.b   d0,d3
+    move.b  d2,d4
+    lsl.w   #8,d4
+    move.b  d3,d4
+    move.l  d4,(a1)+
+    dbra    d7,.bld
+    moveq   #0,d6
+    move.b  rg_fx,d6
+    moveq   #8,d7
+    sub.w   d6,d7
+    move.w  d6,d0
+    lsl.w   #2,d0
+    lea     bg_m1,a0
+    move.l  0(a0,d0.w),d3
+    lea     bg_m2,a0
+    move.l  0(a0,d0.w),d4
+    lea     linebuf,a1
+    move.l  (a1)+,d0
+    moveq   #15,d5
+.o:
+    move.l  (a1)+,d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    movep.l d2,0(a2)
+    move.l  (a1)+,d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    movep.l d2,1(a2)
+    addq.l  #8,a2
+    dbra    d5,.o
+    rts
+
+; build_palette: the 16 ST colours, and each sprite colour's ST colour
+build_palette:
+    lea     nes_pal,a0
+    lea     st_rgb,a1
+    lea     pend_pal,a2
+""" + self._palette_code()
+
+    def _palette_code(self):
+        out = []
+        for slot in range(16):
+            src = slot if slot % 4 else {0: 0, 4: 0x11, 8: 0x12, 12: 0x13}[slot]
+            out += ["    moveq   #0,d0", f"    move.b  {src}(a0),d0", "    andi.b  #$3F,d0",
+                    "    add.w   d0,d0", f"    move.w  0(a1,d0.w),{2 * slot}(a2)"]
+        # sprite palettes 1-3: nearest colour; palette 0: slots 4, 8, 12
+        out += ["    lea     spr_sel,a3", "    lea     sel_tab,a4"]
+        for q in range(4):
+            for c in range(1, 4):
+                if q == 0:
+                    out += [f"    move.l  {4 * 4 * c}(a4),(a3)+"]
+                else:
+                    out += ["    moveq   #0,d0", f"    move.b  {0x10 + q * 4 + c}(a0),d0",
+                            "    andi.b  #$3F,d0", "    add.w   d0,d0",
+                            "    move.w  0(a1,d0.w),d0", "    bsr.w   nearest",
+                            "    lsl.w   #2,d1", "    move.l  0(a4,d1.w),(a3)+"]
+        out += ["    rts", """
+; nearest: d0.w = ST colour -> d1.w = the closest of the 16 (pend_pal)
+nearest:
+    movem.l d2-d7/a2,-(sp)
+    lea     pend_pal,a2
+    moveq   #0,d1
+    move.w  #$7FFF,d2
+    moveq   #0,d3
+.lp:
+    move.w  (a2)+,d4
+    moveq   #0,d6
+    move.w  d0,d5
+    lsr.w   #8,d5
+    andi.w  #7,d5
+    move.w  d4,d7
+    lsr.w   #8,d7
+    andi.w  #7,d7
+    sub.w   d7,d5
+    bpl.s   .p0
+    neg.w   d5
+.p0:
+    add.w   d5,d6
+    move.w  d0,d5
+    lsr.w   #4,d5
+    andi.w  #7,d5
+    move.w  d4,d7
+    lsr.w   #4,d7
+    andi.w  #7,d7
+    sub.w   d7,d5
+    bpl.s   .p1
+    neg.w   d5
+.p1:
+    add.w   d5,d6
+    move.w  d0,d5
+    andi.w  #7,d5
+    move.w  d4,d7
+    andi.w  #7,d7
+    sub.w   d7,d5
+    bpl.s   .p2
+    neg.w   d5
+.p2:
+    add.w   d5,d6
+    cmp.w   d2,d6
+    bcc.s   .worse
+    move.w  d6,d2
+    move.w  d3,d1
+    tst.w   d6
+    beq.s   .out
+.worse:
+    addq.w  #1,d3
+    cmpi.w  #16,d3
+    bne.w   .lp
+.out:
+    movem.l (sp)+,d2-d7/a2
+    rts
+"""]
+        return "\n".join(out)
+
+    # ------------------------------------------------------------------------
+    def sprites(self):
+        return """
+; ---------------------------------------------------------------------------
+; sprites
+; ---------------------------------------------------------------------------
+draw_sprites:
+    lea     oam+252,a6          ; sprite 63 first: lower numbers end up in front
+    moveq   #63,d7
+.spr:
+    moveq   #0,d0
+    move.b  (a6),d0
+    addq.w  #1,d0               ; top line
+    cmpi.w  #240,d0
+    bcc.w   .next
+    movem.l d7/a6,-(sp)
+    move.w  d0,sp_y
+    move.b  1(a6),sp_tile
+    move.b  2(a6),sp_attr
+    moveq   #0,d0
+    move.b  3(a6),d0
+    addi.w  #32,d0
+    move.w  d0,sp_x
+    moveq   #8,d0
+    btst    #5,top_ctrl
+    beq.s   .h8
+    moveq   #16,d0
+.h8:
+    move.w  d0,sp_h
+    ; colours: spr_sel + palette * 12
+    moveq   #3,d0
+    and.b   sp_attr,d0
+    mulu    #12,d0
+    lea     spr_sel,a0
+    adda.w  d0,a0
+    move.l  (a0)+,sp_sel1
+    move.l  (a0)+,sp_sel2
+    move.l  (a0),sp_sel3
+    ; shift and its masks
+    move.w  sp_x,d0
+    andi.w  #7,d0
+    move.w  d0,sp_sh
+    lsl.w   #2,d0
+    lea     spr_ma,a0
+    move.l  0(a0,d0.w),sp_ma
+    lea     spr_mb,a0
+    move.l  0(a0,d0.w),sp_mb
+    ; screen byte offsets of the two columns
+    move.w  sp_x,d0
+    lsr.w   #3,d0
+    move.w  d0,d1
+    lsr.w   #1,d1
+    lsl.w   #3,d1
+    andi.w  #1,d0
+    add.w   d0,d1
+    move.w  d1,sp_cola
+    move.w  sp_x,d0
+    addq.w  #8,d0
+    lsr.w   #3,d0
+    move.w  d0,sp_colbn
+    move.w  d0,d1
+    lsr.w   #1,d1
+    lsl.w   #3,d1
+    andi.w  #1,d0
+    add.w   d0,d1
+    move.w  d1,sp_colb
+    clr.w   sp_r
+.row:
+    move.w  sp_r,d0
+    cmp.w   sp_h,d0
+    bcc.w   .done
+    move.w  sp_y,d1
+    add.w   d0,d1               ; NES line
+    cmpi.w  #240,d1
+    bcc.w   .done
+    cmpi.w  #TOP,d1
+    bcs.w   .rnext
+    cmpi.w  #TOP+200,d1
+    bcc.w   .done
+    ; pattern row
+    btst    #7,sp_attr
+    beq.s   .nv
+    move.w  sp_h,d2
+    subq.w  #1,d2
+    sub.w   d0,d2
+    move.w  d2,d0
+.nv:                            ; d0 = row in the sprite
+    moveq   #0,d2
+    move.b  sp_tile,d2
+    cmpi.w  #16,sp_h
+    bne.s   .s8
+    move.w  d2,d3
+    andi.w  #1,d3
+    lsl.w   #8,d3
+    lsl.w   #4,d3               ; $1000 for odd tiles
+    andi.w  #$FE,d2
+    btst    #3,d0
+    beq.s   .t16
+    addq.w  #1,d2
+.t16:
+    andi.w  #7,d0
+    bra.s   .pat
+.s8:
+    moveq   #0,d3
+    btst    #3,top_ctrl
+    beq.s   .pat
+    move.w  #$1000,d3
+.pat:
+    lsl.w   #4,d2
+    add.w   d2,d3
+    add.w   d0,d3
+    lea     chr,a0
+    adda.w  d3,a0
+    moveq   #0,d2
+    moveq   #0,d3
+    move.b  (a0),d2             ; low plane
+    move.b  8(a0),d3            ; high plane
+    btst    #6,sp_attr
+    beq.s   .nh
+    lea     rev_tab,a0
+    move.b  0(a0,d2.w),d2
+    move.b  0(a0,d3.w),d3
+.nh:
+    move.w  d2,d4
+    or.w    d3,d4               ; opaque
+    beq.w   .rnext
+    lea     rep_tab,a1
+    move.w  d2,d5
+    and.w   d3,d5               ; colour 3
+    move.w  d3,d6
+    not.w   d6
+    and.w   d2,d6               ; colour 1
+    not.w   d2
+    and.w   d3,d2               ; colour 2
+    lsl.w   #2,d6
+    move.l  0(a1,d6.w),d6
+    and.l   sp_sel1,d6
+    lsl.w   #2,d2
+    move.l  0(a1,d2.w),d2
+    and.l   sp_sel2,d2
+    or.l    d2,d6
+    lsl.w   #2,d5
+    move.l  0(a1,d5.w),d5
+    and.l   sp_sel3,d5
+    or.l    d5,d6               ; d6 = the four planes
+    lsl.w   #2,d4
+    move.l  0(a1,d4.w),d4       ; d4 = the mask in every plane
+    ; screen line
+    subi.w  #TOP,d1
+    mulu    #160,d1
+    move.l  scr_back,a2
+    adda.l  d1,a2
+    move.w  sp_sh,d0
+    ; left byte
+    move.l  d6,d2
+    lsr.l   d0,d2
+    and.l   sp_ma,d2
+    move.l  d4,d3
+    lsr.l   d0,d3
+    and.l   sp_ma,d3
+    not.l   d3
+    move.w  sp_cola,d1
+    lea     0(a2,d1.w),a0
+    movep.l 0(a0),d1
+    and.l   d3,d1
+    or.l    d2,d1
+    movep.l d1,0(a0)
+    ; right byte, if any and still inside the NES picture
+    tst.w   d0
+    beq.s   .rnext
+    cmpi.w  #36,sp_colbn
+    bcc.s   .rnext
+    moveq   #8,d1
+    sub.w   d0,d1
+    lsl.l   d1,d6
+    and.l   sp_mb,d6
+    lsl.l   d1,d4
+    and.l   sp_mb,d4
+    not.l   d4
+    move.w  sp_colb,d1
+    lea     0(a2,d1.w),a0
+    movep.l 0(a0),d1
+    and.l   d4,d1
+    or.l    d6,d1
+    movep.l d1,0(a0)
+.rnext:
+    addq.w  #1,sp_r
+    bra.w   .row
+.done:
+    movem.l (sp)+,d7/a6
+.next:
+    subq.l  #4,a6
+    dbra    d7,.spr
+    rts
+"""
+
+    # ------------------------------------------------------------------------
+    def interrupts(self):
+        return """
+; ---------------------------------------------------------------------------
+; interrupts
+; ---------------------------------------------------------------------------
+
+; vbl_work: shows a finished screen (base address and colours)
+vbl_work:
+    tst.b   flip_state
+    beq.s   .done
+    cmpi.b  #2,flip_state
+    bne.s   .one
+    movem.l d0/a0-a1,-(sp)
+    move.l  pend_base,d0
+    lsr.l   #8,d0
+    move.b  d0,$ffff8203.w
+    lsr.w   #8,d0
+    move.b  d0,$ffff8201.w
+    lea     pend_pal,a0
+    lea     $ffff8240.w,a1
+    moveq   #7,d0
+.c:
+    move.l  (a0)+,(a1)+
+    dbra    d0,.c
+    movem.l (sp)+,d0/a0-a1
+.one:
+    subq.b  #1,flip_state
+.done:
+    rts
+
+vbl:
+    addq.l  #1,tick
+    bsr.s   vbl_work
+    move.l  old_vbl,-(sp)       ; and on to the system's VBL
+    rts
+
+; acia: keyboard (and MIDI) interrupt. Keeps keys[scan code] = $FF while
+; held, joy = the last joystick 1 report, quit when Esc is pressed.
+acia:
+    movem.l d0-d1/a0,-(sp)
+.again:
+    move.b  $fffffc00.w,d0
+    btst    #7,d0
+    beq.s   .midi
+    move.b  $fffffc02.w,d0
+    tst.b   ikbd_left
+    beq.s   .new
+    subq.b  #1,ikbd_left
+    cmpi.b  #$FF,ikbd_kind
+    bne.s   .midi
+    move.b  d0,joy
+    bra.s   .midi
+.new:
+    cmpi.b  #$F6,d0
+    bcs.s   .key
+    move.b  d0,ikbd_kind
+    moveq   #0,d1
+    move.b  d0,d1
+    subi.b  #$F6,d1
+    lea     ikbd_len,a0
+    move.b  0(a0,d1.w),ikbd_left
+    bra.s   .midi
+.key:
+    moveq   #$7F,d1
+    and.b   d0,d1
+    lea     keys,a0
+    tst.b   d0
+    smi     d0
+    not.b   d0
+    move.b  d0,0(a0,d1.w)
+    cmpi.b  #""" + f"${KEY_ESC:02X}" + """,d1
+    bne.s   .midi
+    tst.b   d0
+    beq.s   .midi
+    st      quit
+.midi:
+    btst    #7,$fffffc04.w
+    beq.s   .done
+    tst.b   $fffffc06.w
+.done:
+    btst    #4,$fffffa01.w      ; still an interrupt waiting?
+    beq.w   .again
+    bclr    #6,$fffffa11.w      ; in service: done
+    movem.l (sp)+,d0-d1/a0
+    rte
+ikbd_len:                       ; bytes after the headers $F6-$FF
+    dc.b 7,5,2,2,2,2,6,2,1,1
+    even
+"""
+
+
+def sprite_bss():
+    return [("sp_y", 2), ("sp_x", 2), ("sp_h", 2), ("sp_r", 2), ("sp_sh", 2), ("sp_cola", 2),
+            ("sp_colb", 2), ("sp_colbn", 2), ("sp_sel1", 4), ("sp_sel2", 4), ("sp_sel3", 4),
+            ("sp_ma", 4), ("sp_mb", 4), ("sp_tile", 1), ("sp_attr", 1)]

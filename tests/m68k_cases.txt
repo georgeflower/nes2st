@@ -64,3 +64,21 @@ adda.l a0,a1
 movea.w d4,a1
 move.w a0,d6
 move.b d0,-(a7)
+    trap #1
+    trap #14
+    rte
+    dbra d0,near
+    dbne d3,near
+    move.w sr,-(sp)
+    move.w (sp)+,sr
+    move.w #$2700,sr
+    mulu.w #40,d1
+    mulu d2,d3
+    divu #10,d4
+    btst #0,$fffffc00
+    bclr #6,$fffffa11
+    move.b $fffffc02,d0
+    movep.l d0,0(a2)
+    movep.l d1,7(a1)
+    movep.w d2,(a0)
+    movep.l 2(a3),d4

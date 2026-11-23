@@ -10,9 +10,10 @@ with vasm for the real machine:
     name    equ $F00000
             dc.b / dc.w / dc.l, even
 
-Supported: move movea moveq lea clr neg not tst ext swap jmp jsr rts movem
+Supported: move movea moveq movep lea clr neg not tst ext swap jmp jsr rts movem
 scc addq subq bcc/bra/bsr or and sub add cmp eor (incl. the i/a forms)
-addx subx asl asr lsl lsr roxl roxr rol ror btst bset bclr.
+addx subx asl asr lsl lsr roxl roxr rol ror btst bset bclr bchg
+mulu muls divu divs dbcc trap rte, move to/from sr.
 Addressing: Dn An (An) (An)+ -(An) d16(An) d8(An,Xn.w|l) abs.w abs.l #imm.
 Branches are always .w unless .s is given. A bare label as an operand is
 absolute long.
@@ -207,6 +208,44 @@ class Assembler:
             return self.w(0x4E71)
         if mn == "illegal":
             return self.w(0x4AFC)
+        if mn == "rte":
+            return self.w(0x4E73)
+        if mn == "trap":
+            need(1)
+            return self.w(0x4E40 | (self.value(o[0].expr, pass_no) & 15))
+        if mn.startswith("db") and (mn[2:] in COND or mn == "dbra"):
+            need(2)
+            cond = 1 if mn == "dbra" else COND[mn[2:]]
+            disp = self.value(o[1].expr, pass_no) - (pc + 2)
+            if pass_no == 2 and not -32768 <= disp <= 32767:
+                raise AsmError(f"branch out of range to {o[1].expr}")
+            return self.w(0x50C8 | (cond << 8) | o[0].reg) + self.w(disp)
+        if mn in ("mulu", "muls", "divu", "divs"):
+            need(2)
+            base = {"mulu": 0xC0C0, "muls": 0xC1C0, "divu": 0x80C0, "divs": 0x81C0}[mn]
+            m, r, x = self.ea(o[0], 2, pass_no)
+            return self.w(base | (o[1].reg << 9) | (m << 3) | r) + x
+        if mn == "move" and len(o) == 2 and any(
+                op.mode == "absl" and op.expr.strip().lower() == "sr" for op in o):
+            if o[1].mode == "absl" and o[1].expr.strip().lower() == "sr":
+                m, r, x = self.ea(o[0], 2, pass_no)
+                return self.w(0x46C0 | (m << 3) | r) + x
+            m, r, x = self.ea(o[1], 2, pass_no)
+            return self.w(0x40C0 | (m << 3) | r) + x
+        if mn == "movep":
+            need(2)
+            size = size or 2
+            if o[0].mode == "dn":       # register to memory
+                opm, dn, mem = (7 if size == 4 else 6), o[0].reg, o[1]
+            else:
+                opm, dn, mem = (5 if size == 4 else 4), o[1].reg, o[0]
+            if mem.mode == "ind":
+                d, ar = 0, mem.reg
+            elif mem.mode == "disp":
+                d, ar = self.value(mem.expr, pass_no), mem.reg
+            else:
+                raise AsmError("movep needs d16(An)")
+            return self.w((dn << 9) | (opm << 6) | 0x08 | ar) + self.w(d)
         if mn == "moveq":
             need(2)
             v = self.value(o[0].expr, pass_no)

@@ -30,7 +30,12 @@ Steps 1 and 2 are done, step 3 is working on test programs:
 
 The test ROM and random instruction sequences match byte for byte, and so
 does Zelda: 3000 frames each with three different random-button runs, from
-the title screen into play. Nothing draws yet: the PPU backend comes after.
+the title screen into play.
+
+Step 5 has started: the **ST builder** puts the translated game, a 68000
+PPU and a renderer into a real ST program on a floppy image. It draws the
+picture in software and is slow; the first aim is Zelda's title screen in
+Hatari.
 
 ## Tracer
 
@@ -172,6 +177,54 @@ The fallback interpreter ran 1834 6502 instructions, entered at 2 place(s) with 
 `--omit-every N` leaves every Nth instruction untranslated on purpose, to
 test the interpreter. The bench needs `pip install unicorn`.
 
+## ST program
+
+```
+python -m tools.st zelda.nes z1.json --check 150
+```
+
+Writes `builds/ZN2A001.ST`, a 720 KB floppy image with the game in its
+`AUTO` folder (it starts when the ST boots from the disk), and the same
+program as `builds/ZELDA.PRG`. Each build takes the next number:
+ZN2A002.ST, ZN2A003.ST and so on (`--disk NAME.ST` to choose one,
+`--prefix` to change the letters).
+
+`--check N` first runs a test build of the program on the PC for N frames
+(Unicorn, no TOS) and saves a picture of the ST screen in `shots/`, so you
+can see the title screen before trying the disk. `--check-every 50` saves
+one every 50 frames; `--check-input play.txt` (or an .fm2) presses buttons.
+
+What the program does on the ST:
+
+- The translated game runs in supervisor mode; the NES PPU registers,
+  OAM DMA, the controller and the mapper are 68000 routines behind the
+  translator's hooks.
+- Once a frame (when the game waits for the NMI) the frame that ended is
+  drawn into the hidden one of two screens, and the VBL interrupt shows it.
+  Then the NMI handler runs. 50 frames a second at most, like a PAL NES.
+- Low resolution, the 256 NES pixels in the middle, NES lines 24 to 223
+  (`--top` moves that window; the ST shows 200 of the 240 lines).
+- Colours: background palette p, colour c is ST colour p*4+c, so the bit
+  planes come straight from the tile bytes. ST colours 4, 8 and 12 hold the
+  first sprite palette (Link); the other sprite palettes use the nearest of
+  the 16 colours.
+- Scroll splits: the scroll at the start of the frame down to the sprite 0
+  split, the scroll written after the split below it (Zelda's status bar).
+- Not done yet: sound, sprites behind the background, 8 sprites per line,
+  the left-column mask, CHR banking. Mappers 0, 1 (MMC1), 2 and 7.
+
+Keys: arrows, X or Control = A, Z, Space or Alternate = B, Tab = Select,
+Return = Start, Esc = quit. A joystick in port 1 works too (fire = A).
+
+If the game reaches something it cannot do, the screen border turns a
+colour and stays (Esc still quits): red = an opcode the fallback
+interpreter cannot run, magenta = BRK, yellow = the NMI handler waits for a
+frame.
+
+The pictures are checked in `tests/test_st.py`: a test ROM with fine and
+coarse scroll, a sprite 0 split and flipped sprites is drawn by the 68000
+code and must match the tracer's picture of the same frame pixel for pixel.
+
 ## On Windows (PowerShell)
 
 Run from the repo folder, with paths as usual:
@@ -180,6 +233,7 @@ Run from the repo folder, with paths as usual:
 python -m tools.tracer run .\zelda.nes --frames 3000 --input .\play.txt --out z1.json
 python -m tools.analyzer .\zelda.nes z1.json --out-dir out
 python -m tools.bench .\zelda.nes z1.json --nmis 600 --input .\play.txt
+python -m tools.st .\zelda.nes z1.json --check 150
 ```
 
 Button scripts made with `echo ... > play.txt` in Windows PowerShell are
@@ -196,7 +250,8 @@ python -m unittest discover -s tests -t .
 `test_tracer` and `test_analyzer` build a small MMC1 test ROM in Python and
 check that every pattern is picked up. `test_translator` runs that ROM, and
 programs of random instructions with branches on every flag, through the
-bench. `test_m68k_asm` checks the built-in assembler against Capstone. Two more tests run freely available
+bench. `test_st` draws test pictures with the ST program and checks the
+PRG and disk image files. `test_m68k_asm` checks the built-in assembler against Capstone. Two more tests run freely available
 test programs if they have been downloaded (commands at the top of each file):
 `test_cpu_dormann` (Klaus Dormann's 6502 functional test) and `test_blargg`
 (blargg's `official_only.nes`, a real 256 KB MMC1 program that the tracer

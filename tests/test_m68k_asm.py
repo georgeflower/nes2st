@@ -23,7 +23,7 @@ class AsmTest(unittest.TestCase):
         with open(CASES) as f:
             cases = [c for c in f.read().splitlines() if c.strip()]
         for c in cases:
-            code, _ = assemble("    " + c, base=0x1000, symbols={"prg": 0x100000})
+            code, _ = assemble("    " + c, base=0x1000, symbols={"prg": 0x100000, "near": 0x1010})
             dis = list(self.md.disasm(code, 0x1000))
             self.assertEqual(len(dis), 1, c)
             self.assertEqual(dis[0].size, len(code), c)

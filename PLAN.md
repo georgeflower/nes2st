@@ -210,10 +210,40 @@ was not possible in the build environment; the output is vasm-compatible.
 
 - Done: dispatch (binary search over a sorted table), `mem_read`,
   `mem_write`, `zp_ptr`, `php_get`, `plp_set`, the fallback interpreter.
-- Mapper registers (MMC1's serial writes) update the current bank.
-- NMI runs from the ST VBL. PAL NES is 50 Hz like a PAL ST, so the pace
-  matches.
-- $4016 reads return joystick/keyboard state through a fake shift register.
+- Done (`tools/st`): mapper registers (MMC1's serial writes, UxROM, AxROM)
+  update the current bank and the mirroring; $4016 reads return the
+  keyboard/joystick state through the NES shift register; the PPU
+  registers, VRAM, palette and OAM DMA are emulated at register level.
+- The NMI runs on the main thread when the game waits for it (idle loop,
+  vblank or sprite 0 wait), after the next ST VBL. PAL NES is 50 Hz like a
+  PAL ST, so the pace matches when the drawing keeps up. The same order as
+  the test bench, so what the bench checks is what runs on the ST.
+
+### The ST program (step 5, started)
+
+`python -m tools.st` builds `ZN2A###.ST` floppy images with the program in
+AUTO. Layout: 68000 code, then the PRG (and CHR) ROM as data, everything
+else in the BSS (NES RAM, cartridge RAM, CHR RAM, nametables, two screens,
+stack). The source is assembled at two addresses and the longs that differ
+make the GEMDOS relocation table.
+
+Generic drawing, per frame, in software:
+
+- Background line by line from the nametables, 33 tiles a line (fetched
+  once per tile row), planes written as bytes; fine X scroll shifts four
+  planes at once in a long and writes them with `movep.l`.
+- Colours chosen so that planes 0/1 are the tile bytes and planes 2/3 the
+  palette bits masked by the pixel, so no lookup per pixel.
+- Sprites masked into the screen with `movep.l`, 4 planes at a time.
+- Double-buffered screens, swapped (with the palette) in the VBL.
+
+Measured on the PC only so far (Unicorn has no cycle count). Expected to be
+slow: roughly 1 M cycles a frame for the background alone. Next:
+
+1. Zelda's title screen on Hatari, then in play.
+2. Draw only what changed (nametable writes, scroll, palette, OAM), and
+   cache converted tiles.
+3. Sprites behind the background, the 8-sprites-a-line limit, sound.
 
 ## 5. Hooks: where the ST-native work lives
 
@@ -281,6 +311,8 @@ straight into the "replace" back end.
    play (dungeons, deaths, saving), which reach the code no trace ran yet.
 4. All banks, interpreter fallback, MMC1. Game logic matches frame for frame.
 5. Generic PPU back end on Hatari: title screen and overworld, slowly.
+   Started: `tools/st` builds the disk image; the drawing matches the
+   tracer's pictures on test ROMs.
 6. Replace back end with the native Zelda routines: full speed on a real
    520 STFM.
 7. Second game to prove the framework: Faxanadu (also MMC1, and it scrolls,
