@@ -261,7 +261,14 @@ Second build: only what changed is drawn.
 Still slow: a scroll (Zelda's screen-to-screen scrolling) draws everything
 every frame. Next:
 
-1. The cave: `--compare` against the 6502 with a recording that walks in.
+1. The cave: `--compare` with the author's recording that walks in found
+   the ST code innocent. Built from `all.json` (which has been in the
+   cave) the ST program matches the 6502 for 3000 frames, through the
+   cave. Built from `z1.json` alone (never in a cave) the bench fails the
+   same way as the ST: in frame 1560 the translated code jumps to b1:9085,
+   which is not code. A translation mistake in code no trace ran; the
+   bench now prints where the translated code parts from the 6502, to
+   find it.
 2. Zelda in Hatari: where the time goes now (game code against drawing).
 3. Scrolling: move what is on the screen and draw only the new column/row.
 4. Sprites behind the background, the 8-sprites-a-line limit, sound.

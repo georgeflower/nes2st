@@ -81,6 +81,7 @@ class Reference:
         self.nes = NES(rom, region=region)
         n = self.nes
         self.snaps = []          # (frame, ram, wram, writers)
+        self.recording = None    # list: main-thread instruction locations
         self.pad_log = []        # pad state at each $4016 write
         self.writer = {}         # address -> (pc, bank at $8000, kind)
         self._int = []
@@ -119,6 +120,10 @@ class Reference:
         self._int.append((kind, self.nes.frame))
 
     def _on_instr(self, pc, opcode, mn, mode, ea, sp_before):
+        if self.recording is not None and not self._int:
+            n = self.nes
+            bank = n.mapper.prg_offset(0x8000) // 0x4000
+            self.recording.append((self.where((pc, bank, None)), mn))
         if mn == "RTI" and self._int:
             kind, start = self._int.pop()
             if kind == "nmi":
@@ -167,6 +172,7 @@ class Translated:
         self.error = None
         self.stop = None
         self.in_nmi = False
+        self.recording = None
         self.pad_log, self.pad_i = [], 0
         self.interp_entries = {}
         self.phase = "render"   # "render" until the NMI, then "vblank"
@@ -235,6 +241,40 @@ class Translated:
         if pc < CODE:
             return "?"
         return self.loc_of(pc)
+
+    def start_recording(self):
+        """Record every translated 6502 instruction the main thread runs
+        (and each one the fallback interpreter runs), for finding where it
+        parts from the 6502."""
+        self.recording = []
+        if getattr(self, "_rec_hooks", None):
+            return
+        by_addr = {}
+        for n, a in self.syms.items():
+            m = LABEL_RE.match(n)
+            if m:
+                by_addr.setdefault(a, []).append(f"{m.group(1)}:{m.group(2)}")
+        il = self.syms["interp_loop"]
+
+        def on_code(uc, addr, size, user):
+            if self.in_nmi or self.recording is None:
+                return
+            if addr == il:
+                pc = int.from_bytes(uc.mem_read(VARS + 2, 2), "big")
+                bank = uc.mem_read(VARS + VAR_BANK, 1)[0]
+                if pc >= 0xC000:
+                    loc = f"b{self.fixed}:{pc:04X}"
+                elif pc >= 0x8000:
+                    loc = f"b{bank}:{pc:04X}"
+                else:
+                    loc = f"{'ram' if pc < 0x2000 else 'wram'}:{pc:04X}"
+                self.recording.append((loc, "interpreted"))
+                return
+            for loc in by_addr.get(addr, ()):
+                self.recording.append((loc, None))
+        self._rec_hooks = [
+            self.uc.hook_add(UC_HOOK_CODE, on_code, begin=self.rt_end, end=self.code_end),
+            self.uc.hook_add(UC_HOOK_CODE, on_code, begin=il, end=il)]
 
     def _set_bank(self):
         m = self.io.mapper
@@ -447,6 +487,7 @@ class Result:
         self.diffs = []
         self.error = None
         self.lines = []
+        self.fail_index = None
 
 
 def run(rom, trace, nmis, buttons, region="pal", log=None, built=None):
@@ -493,6 +534,7 @@ def run(rom, trace, nmis, buttons, region="pal", log=None, built=None):
             res.nmis = k + 1
             prog.update(k + 1)
             if diffs:
+                res.fail_index = k
                 res.frame = snap[0]
                 res.diffs = diffs
                 res.lines = [describe(ref, t, an, d) for d in diffs[:16]]
@@ -500,6 +542,7 @@ def run(rom, trace, nmis, buttons, region="pal", log=None, built=None):
         else:
             res.ok = True
     except BenchError as e:
+        res.fail_index = res.nmis
         res.error = str(e)
         res.frame = ref.snaps[res.nmis][0] if res.nmis < len(ref.snaps) else None
     prog.done(res.nmis)
@@ -507,3 +550,88 @@ def run(rom, trace, nmis, buttons, region="pal", log=None, built=None):
     res.interp_entries = t.interp_entries
     res.interp_count = t.interp_count()
     return res
+
+
+def diverge(rom, trace, k, buttons, region="pal", log=None, built=None, context=12):
+    """Runs both sides again up to NMI k (0-based index of the one that
+    failed), then records the main thread's 6502 instructions on both sides
+    until that NMI, and returns lines showing where the translated code
+    first does something else than the 6502."""
+    import difflib
+    from tools.progress import Log
+    log = log or Log(quiet=True)
+    an, tr, code, syms = built or build(rom, trace, log=log)
+    ref = Reference(rom, region)
+    log.info(f"Running the 6502 again up to NMI {k}, recording its last frame")
+    f = 0
+    while len(ref.snaps) < k + 1 and f < k + 200:
+        if len(ref.snaps) == k and ref.recording is None:
+            ref.recording = []
+        ref.run_frame(buttons(f))
+        if len(ref.snaps) == k and ref.recording is None:
+            ref.recording = []      # starts after NMI k-1 ended
+        f += 1
+    rseq = ref.recording or []
+    # the 6502 got to NMI k, and may have run past it in the same frame
+    t = Translated(rom, an, tr, code, syms, region)
+    t.pad_log = ref.pad_log
+    log.info("Running the translated code again, recording the same frame")
+    stopped = None
+    try:
+        for i in range(k + 1):
+            t.buttons = buttons(ref.snaps[i][0]) if i < len(ref.snaps) else 0
+            t.io.bus.pad_state = t.buttons
+            if i == k:
+                t.start_recording()
+            for _ in range(1000):
+                why = t.run_main()
+                ran = t.nmi_enabled()
+                if ran:
+                    t.run_nmi()
+                t.resume(why)
+                if ran:
+                    break
+    except BenchError as e:
+        stopped = str(e)
+    tseq = t.recording or []
+    # leave out the wait loops: the 6502 goes round them many times, the
+    # translated code calls a hook instead
+    waits = set()
+    for start in list(tr.poll_hook) + list(tr.idle_before) + list(tr.idle_self):
+        loc = start
+        for _ in range(6):
+            ins = an.instrs.get(loc)
+            if ins is None:
+                break
+            waits.add(fmt_loc(loc))
+            if ins.mn in ("BNE", "BEQ", "BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "JMP"):
+                break
+            loc = (loc[0], loc[1] + ins.length)
+    rseq = [x for x in rseq if x[0] not in waits]
+    tseq = [x for x in tseq if x[0] not in waits]
+    a = [x[0] for x in rseq]
+    b = [x[0] for x in tseq]
+    out = [f"Main thread after NMI {k}: the 6502 ran {len(a)} instructions, the translated "
+           f"code {len(b)}" + (f" (then stopped: {stopped})" if stopped else "")]
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        out.append(f"They part after {i1} matching instructions. Last ones both ran:")
+        for loc in a[max(0, i1 - context):i1]:
+            ins = an.instrs.get(parse_loc(loc))
+            out.append(f"    {loc}  {ins.text() if ins else ''}")
+        out.append("  then the 6502 ran:")
+        for loc, _ in rseq[i1:min(i2, i1 + context)] or [("(nothing more)", None)]:
+            ins = an.instrs.get(parse_loc(loc)) if ":" in loc else None
+            out.append(f"    {loc}  {ins.text() if ins else ''}")
+        out.append("  and the translated code ran:")
+        for loc, how in tseq[j1:min(j2, j1 + context)] or [("(nothing more)", None)]:
+            ins = an.instrs.get(parse_loc(loc)) if ":" in loc else None
+            out.append(f"    {loc}  {ins.text() if ins else ''}"
+                       f"{'  (interpreted)' if how else ''}"
+                       f"{'' if ins or how else '  (no translation here)'}")
+        break
+    else:
+        out.append("Both ran the same instructions in that frame.")
+    return out

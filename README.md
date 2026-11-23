@@ -174,6 +174,12 @@ The fallback interpreter ran 1834 6502 instructions, entered at 2 place(s) with 
   b7:F310  (1x)
 ```
 
+When it fails, the bench runs both sides again up to the failing frame and
+records every 6502 instruction the main thread runs in that frame, on both
+sides (wait loops left out). It prints the last instructions both ran and
+where they part: what the 6502 did next and what the translated code did.
+`--no-diverge` skips that.
+
 `--omit-every N` leaves every Nth instruction untranslated on purpose, to
 test the interpreter. The bench needs `pip install unicorn`.
 

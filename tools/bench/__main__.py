@@ -61,6 +61,8 @@ def main(argv=None):
     ap.add_argument("--omit-every", type=int, default=0, metavar="N",
                     help="leave every Nth instruction untranslated, to test the "
                          "fallback interpreter")
+    ap.add_argument("--no-diverge", action="store_true",
+                    help="on a failure, do not run again to show where the code parts")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("-q", "--quiet", action="store_true")
     args = ap.parse_args(argv)
@@ -104,6 +106,14 @@ def main(argv=None):
             print(f"  {line}")
         if len(res.diffs) > len(res.lines):
             print(f"  ... and {len(res.diffs) - len(res.lines)} more")
+    if res.fail_index is not None and not args.no_diverge:
+        from .bench import diverge
+        try:
+            for line in diverge(rom, trace, res.fail_index, button_fn(args, log),
+                                region=args.region, log=log, built=built):
+                print(line)
+        except Exception as e:      # the report is a help, not the result
+            print(f"(could not compare the instructions: {e})")
     print(f"took {log.elapsed():.1f} s")
     return 1
 
