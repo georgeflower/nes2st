@@ -120,10 +120,10 @@ class Reference:
         self._int.append((kind, self.nes.frame))
 
     def _on_instr(self, pc, opcode, mn, mode, ea, sp_before):
-        if self.recording is not None and not self._int:
+        if self.recording is not None:
             n = self.nes
             bank = n.mapper.prg_offset(0x8000) // 0x4000
-            self.recording.append((self.where((pc, bank, None)), mn))
+            self.recording.append((self.where((pc, bank, None)), mn, bool(self._int)))
         if mn == "RTI" and self._int:
             kind, start = self._int.pop()
             if kind == "nmi":
@@ -257,7 +257,7 @@ class Translated:
         il = self.syms["interp_loop"]
 
         def on_code(uc, addr, size, user):
-            if self.in_nmi or self.recording is None:
+            if self.recording is None:
                 return
             if addr == il:
                 pc = int.from_bytes(uc.mem_read(VARS + 2, 2), "big")
@@ -268,10 +268,10 @@ class Translated:
                     loc = f"b{bank}:{pc:04X}"
                 else:
                     loc = f"{'ram' if pc < 0x2000 else 'wram'}:{pc:04X}"
-                self.recording.append((loc, "interpreted"))
+                self.recording.append((loc, "interpreted", self.in_nmi))
                 return
             for loc in by_addr.get(addr, ()):
-                self.recording.append((loc, None))
+                self.recording.append((loc, None, self.in_nmi))
         self._rec_hooks = [
             self.uc.hook_add(UC_HOOK_CODE, on_code, begin=self.rt_end, end=self.code_end),
             self.uc.hook_add(UC_HOOK_CODE, on_code, begin=il, end=il)]
@@ -607,31 +607,40 @@ def diverge(rom, trace, k, buttons, region="pal", log=None, built=None, context=
             if ins.mn in ("BNE", "BEQ", "BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "JMP"):
                 break
             loc = (loc[0], loc[1] + ins.length)
-    rseq = [x for x in rseq if x[0] not in waits]
-    tseq = [x for x in tseq if x[0] not in waits]
+    out = []
+    for part, nmi in (("Main thread", False), ("NMI handler", True)):
+        r = [x for x in rseq if x[2] == nmi and x[0] not in waits]
+        t_ = [x for x in tseq if x[2] == nmi and x[0] not in waits]
+        out += _parting(an, part, k, r, t_, stopped, context)
+    return out
+
+
+def _parting(an, part, k, rseq, tseq, stopped, context):
+    import difflib
     a = [x[0] for x in rseq]
     b = [x[0] for x in tseq]
-    out = [f"Main thread after NMI {k}: the 6502 ran {len(a)} instructions, the translated "
+    out = [f"{part}, frame of NMI {k}: the 6502 ran {len(a)} instructions, the translated "
            f"code {len(b)}" + (f" (then stopped: {stopped})" if stopped else "")]
+
+    def show(seq):
+        lines = []
+        for x in seq:
+            loc, how = x[0], x[1]
+            ins = an.instrs.get(parse_loc(loc)) if ":" in loc else None
+            lines.append(f"    {loc}  {ins.text() if ins else ''}"
+                         f"{'  (interpreted)' if how == 'interpreted' else ''}")
+        return lines or ["    (nothing more)"]
     sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             continue
-        out.append(f"They part after {i1} matching instructions. Last ones both ran:")
-        for loc in a[max(0, i1 - context):i1]:
-            ins = an.instrs.get(parse_loc(loc))
-            out.append(f"    {loc}  {ins.text() if ins else ''}")
+        out.append(f"  They part after {i1} matching instructions. Last ones both ran:")
+        out += show(rseq[max(0, i1 - context):i1])
         out.append("  then the 6502 ran:")
-        for loc, _ in rseq[i1:min(i2, i1 + context)] or [("(nothing more)", None)]:
-            ins = an.instrs.get(parse_loc(loc)) if ":" in loc else None
-            out.append(f"    {loc}  {ins.text() if ins else ''}")
+        out += show(rseq[i1:min(i2, i1 + context)])
         out.append("  and the translated code ran:")
-        for loc, how in tseq[j1:min(j2, j1 + context)] or [("(nothing more)", None)]:
-            ins = an.instrs.get(parse_loc(loc)) if ":" in loc else None
-            out.append(f"    {loc}  {ins.text() if ins else ''}"
-                       f"{'  (interpreted)' if how else ''}"
-                       f"{'' if ins or how else '  (no translation here)'}")
+        out += show(tseq[j1:min(j2, j1 + context)])
         break
     else:
-        out.append("Both ran the same instructions in that frame.")
+        out.append("  Both ran the same instructions.")
     return out
