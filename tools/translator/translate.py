@@ -68,6 +68,7 @@ class Translator:
         self.rts_trick = {parse_loc(s) for s in an.trace.get("rts_jumps", {})}
         self.rti_trick = {parse_loc(s) for s in an.trace.get("rti_jumps", {})}
         self.ram_changed = {parse_loc(s) for s in an.trace.get("ram_code_changed", [])}
+        self._mmc1_runs()
 
     @staticmethod
     def _sort_key(loc):
@@ -120,6 +121,40 @@ class Translator:
         d |= {l for l in self.idle_before | self.idle_self if l in an.instrs}
         self.jump_targets = set(d)
         self.dispatch = d - self.omit
+
+    def _mmc1_runs(self):
+        """MMC1 register loads: STA $x / LSR A, four times, then STA $x, with
+        nothing jumping into the middle. Translated as one call that does
+        the five serial writes (io_mmc1_5); the four LSRs stay as they are."""
+        self.mmc1_first, self.mmc1_skip = {}, set()
+        an = self.an
+        if an.cart.mapper != 1:
+            return
+        for l in self.order:
+            ins = an.instrs[l]
+            if ins.mn != "STA" or ins.mode != ABS or ins.operand < 0x8000:
+                continue
+            reg = (ins.operand >> 13) & 3
+            seq, cur, ok = [l], ins, True
+            for k in range(8):
+                nxt = self.fall_loc(cur)
+                n = an.instrs.get(nxt)
+                if n is None or nxt in self.omit or not self.single_pred(nxt, cur.loc):
+                    ok = False
+                    break
+                if k % 2 == 0:
+                    good = n.mn == "LSR" and n.mode == ACC
+                else:
+                    good = (n.mn == "STA" and n.mode == ABS and n.operand >= 0x8000
+                            and (n.operand >> 13) & 3 == reg)
+                if not good:
+                    ok = False
+                    break
+                seq.append(nxt)
+                cur = n
+            if ok:
+                self.mmc1_first[l] = ins.operand
+                self.mmc1_skip.update(seq[2::2])
 
     # -- helpers -------------------------------------------------------------
     def o(self, line):
@@ -714,6 +749,13 @@ class Translator:
             elif mn == "BRK":
                 self.o("jsr hook_brk")
                 falls = False
+            elif l in self.mmc1_first:
+                self.o("move.b d0,d7")
+                self.o(f"movea.w #{h16(self.mmc1_first[l])},a0")
+                self.o("jsr io_mmc1_5")
+                ccr = {}
+            elif l in self.mmc1_skip:
+                ccr = {}     # done by io_mmc1_5 above
             else:
                 F = DEFS.get(mn, 0) & an.live_out.get(l, ALL)
                 free = 0

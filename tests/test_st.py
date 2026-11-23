@@ -35,7 +35,7 @@ SPRITES = [(40, 5, 0x00, 60), (80, 5, 0x41, 100), (120, 6, 0x82, 13), (150, 6, 0
            (60, 6, 0xC1, 129), (100, 5, 0x02, 0)]
 
 
-def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False):
+def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False):
     a = Asm(0xC000)
     L, op = a.label, a.op
     L("reset")
@@ -69,7 +69,7 @@ def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False):
     op("LDX", "imm", 0)
     L("oamset"); op("LDA", "absx", "sprdata"); op("STA", "absx", 0x0200); op("INX")
     op("CPX", "imm", 4 * len(SPRITES)); op("BNE", "rel", "oamset")
-    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    op("LDA", "imm", 0xA0 if tall else 0x80); op("STA", "abs", 0x2000)
     op("LDA", "imm", 0x1E); op("STA", "abs", 0x2001)
     if split_x is None:
         L("idle"); op("JMP", "abs", "idle")
@@ -116,13 +116,13 @@ def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False):
         op("LDA", "abs", 0x2002)
         op("LDA", "zp", 0x15); op("STA", "abs", 0x2005)
         op("LDA", "imm", scroll_y); op("STA", "abs", 0x2005)
-        op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+        op("LDA", "imm", 0xA0 if tall else 0x80); op("STA", "abs", 0x2000)
         op("RTI")
     op("LDA", "imm", 2); op("STA", "abs", 0x4014)
     op("LDA", "abs", 0x2002)
     op("LDA", "imm", scroll_x); op("STA", "abs", 0x2005)
     op("LDA", "imm", scroll_y); op("STA", "abs", 0x2005)
-    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    op("LDA", "imm", 0xA0 if tall else 0x80); op("STA", "abs", 0x2000)
     op("RTI")
     L("irq"); op("RTI")
     L("paldata"); a.byte(*PALETTE)
@@ -186,8 +186,8 @@ class StTest(unittest.TestCase):
     def test_picture_split_from_top(self):
         self.check_picture(5, 9, top=0, split_x=40)
 
-    def check_moving(self, split_x=None, frames=40):
-        rom = picture_rom(0, 5, split_x, moving=True)
+    def check_moving(self, split_x=None, frames=40, tall=False):
+        rom = picture_rom(0, 5, split_x, moving=True, tall=tall)
         top = 24
         prog = build_program(rom, trace_of(rom, 10), top=top, test=True)
         h = StHarness(prog)
@@ -218,6 +218,9 @@ class StTest(unittest.TestCase):
         """Changing tiles, attributes, sprites and scroll: only what changed
         is redrawn, and the result must still match every frame."""
         self.check_moving()
+
+    def test_moving_tall_sprites(self):
+        self.check_moving(tall=True)
 
     def test_moving_picture_split(self):
         self.check_moving(split_x=30)

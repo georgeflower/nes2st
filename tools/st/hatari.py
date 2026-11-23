@@ -53,7 +53,7 @@ def group(name):
     return f"6502 code {m.group(1)}" if m else name
 
 
-def run(prg, sym, tos, start, end, shot=None, timeout=1200, extra=()):
+def run(prg, sym, tos, start, end, shot=None, timeout=1200, extra=(), keep_dat=None):
     syms = load_syms(sym)
     work = tempfile.mkdtemp(prefix="nes2st_hatari_")
     try:
@@ -78,7 +78,11 @@ def run(prg, sym, tos, start, end, shot=None, timeout=1200, extra=()):
                   re.findall(r"^[0-9A-F]{8}: ([0-9A-F]{2}) ([0-9A-F]{2}) ([0-9A-F]{2}) "
                              r"([0-9A-F]{2})", out, re.M | re.I)]
         with open(dat) as f:
-            prof = aggregate(f.read())
+            raw = f.read()
+        prof = aggregate(raw)
+        if keep_dat:
+            with open(keep_dat, "w") as f:
+                f.write(raw)
         return counts, prof, out
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -93,11 +97,13 @@ def main(argv=None):
     ap.add_argument("--end", type=int, default=900, help="VBL to stop")
     ap.add_argument("--shot", help="save a screenshot at the end")
     ap.add_argument("--top", type=int, default=30, help="routines to list")
+    ap.add_argument("--save", help="keep Hatari's per-instruction profile in this file")
     args = ap.parse_args(argv)
     sym = args.sym or os.path.splitext(args.prg)[0] + ".sym"
     if not shutil.which("hatari"):
         sys.exit("hatari not found")
-    counts, prof, out = run(args.prg, sym, args.tos, args.start, args.end, args.shot)
+    counts, prof, out = run(args.prg, sym, args.tos, args.start, args.end, args.shot,
+                            keep_dat=args.save)
     vbls = args.end - args.start
     if len(counts) == 2:
         n = counts[1] - counts[0]

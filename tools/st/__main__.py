@@ -66,7 +66,8 @@ def check_run(rom, translated, args, log):
     from .harness import StHarness, HarnessError
     from tools.tracer.__main__ import load_input
     log.info(f"Check: running a test build for {args.check} frames in Unicorn")
-    prog = build_program(rom, log=log, top=args.top, test=True, translated=translated)
+    prog = build_program(rom, log=log, top=args.top, test=True, translated=translated,
+                         split_delay=args.split_delay)
     h = StHarness(prog)
     events = []
     if args.check_input:
@@ -137,12 +138,18 @@ def main(argv=None):
     ap.add_argument("--check-input", help="buttons for --check and --compare: input script "
                                           "or .fm2 movie")
     ap.add_argument("--check-input-offset", type=int, default=0, metavar="N")
+    ap.add_argument("--split-delay", type=int, default=2, metavar="LINES",
+                    help="lines from sprite 0's top line to where the scroll split shows "
+                         "(the game's delay after the hit; Zelda: 18)")
     ap.add_argument("--shots-dir", default="shots")
+    ap.add_argument("--autoplay", help="build the program to play this input script or .fm2 by "
+                                       "itself (for profiling and showing bugs); the keys "
+                                       "work again when it ends")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("-q", "--quiet", action="store_true")
     args = ap.parse_args(argv)
     log = Log(quiet=args.quiet, verbose=args.verbose)
-    for p in [args.rom] + args.traces + ([args.check_input] if args.check_input else []):
+    for p in [args.rom] + args.traces + [x for x in (args.check_input, args.autoplay) if x]:
         if not os.path.exists(p):
             ap.exit(2, f"File not found: {p}\n")
     with open(args.rom, "rb") as f:
@@ -162,7 +169,12 @@ def main(argv=None):
             log.info(f"The ST screen at that point: {path}")
         if args.check and not check_run(rom, translated, args, log):
             log.info("Building the disk anyway")
-        prog = build_program(rom, log=log, top=args.top, translated=translated)
+        autoplay = None
+        if args.autoplay:
+            from tools.tracer.__main__ import load_input
+            autoplay, _ = load_input(args.autoplay, 0, "pal", log)
+        prog = build_program(rom, log=log, top=args.top, translated=translated, autoplay=autoplay,
+                             split_delay=args.split_delay)
     except BuildError as e:
         sys.exit(f"build failed: {e}")
     i = prog.info

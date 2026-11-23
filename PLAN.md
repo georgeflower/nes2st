@@ -261,14 +261,40 @@ Second build: only what changed is drawn.
 Still slow: a scroll (Zelda's screen-to-screen scrolling) draws everything
 every frame. Next:
 
-1. The cave: `--compare` with the author's recording that walks in found
+1. Done: the cave. `--compare` with the author's recording that walks in found
    the ST code innocent. Built from `all.json` (which has been in the
    cave) the ST program matches the 6502 for 3000 frames, through the
    cave. Built from `z1.json` alone (never in a cave) the bench fails the
    same way as the ST: in frame 1560 the translated code jumps to b1:9085,
-   which is not code. A translation mistake in code no trace ran; the
-   bench now prints where the translated code parts from the 6502, to
-   find it.
+   which is not code. The bench's new parting report showed why: a call
+   to Zelda's jump-table helper (b5:9082) that no trace ran was translated
+   as a normal call, so the helper read its table address from an empty
+   NES stack. Fixed in the analyzer: every call to a routine that a trace
+   saw throwing its return address away is treated the same, and the
+   words after it are read as a jump table. On Zelda with `z1.json` that
+   finds 7 more such calls and 15 more tables.
+
+Zelda in Hatari (EmuTOS, the program playing a recording by itself):
+
+- Title screen: 16.7 frames a second. 44 sprites (the waterfall and the
+  leaves) take most of the time.
+- Walking on the overworld: about 45 frames a second; with four octoroks
+  and Link: 23. Per frame: sprites about 100,000 cycles, the game's own
+  code about 80,000, putting the background back under sprites 20,000.
+- Vertical scrolling: 26 frames a second (every line drawn again).
+- Found and fixed while doing this: during vertical scrolling Zelda waits
+  for sprite 0 inside its NMI handler, and the frame's scroll was taken
+  after the handler, so the status bar vanished. The frame now starts at
+  the first sprite 0 wait in the handler. The split line needs the game's
+  delay after the hit (`--split-delay`, 18 for Zelda).
+- Bank switching was 8 % of the time: five MMC1 writes through the general
+  I/O routine for every switch. The translator now turns the
+  `STA / LSR A` x4 / `STA` sequence into one call (io_mmc1_5).
+- Sprites: 12 generated inner loops (on a byte / shifted / across two
+  bytes, palette 0 or not, flipped or not), one rectangle per sprite to
+  put the background back. Zelda moves its sprites between OAM slots every
+  frame, so skipping unchanged sprites by slot does not work; by content
+  might.
 2. Zelda in Hatari: where the time goes now (game code against drawing).
 3. Scrolling: move what is on the screen and draw only the new column/row.
 4. Sprites behind the background, the 8-sprites-a-line limit, sound.

@@ -247,6 +247,16 @@ touch, and only those rows are drawn again. A change of scroll, pattern
 table or mirroring draws everything again. Sprites are taken off by
 copying the background back where they were, and drawn again.
 
+Options worth knowing:
+
+- `--split-delay LINES`: how many lines below sprite 0's top the scroll
+  split shows. The runtime cannot time the game's code after the sprite 0
+  hit, so this is set per game. Zelda: 18 (its status bar during vertical
+  scrolling); the default is 2.
+- `--autoplay play.txt` (or an .fm2): the program plays those buttons by
+  itself, frame by frame, then the keys take over. Good for profiling in
+  Hatari and for showing a bug on a real ST.
+
 ### Speed in Hatari
 
 ```
@@ -272,7 +282,7 @@ Run from the repo folder, with paths as usual:
 python -m tools.tracer run .\zelda.nes --frames 3000 --input .\play.txt --out z1.json
 python -m tools.analyzer .\zelda.nes z1.json --out-dir out
 python -m tools.bench .\zelda.nes z1.json --nmis 600 --input .\play.txt
-python -m tools.st .\zelda.nes z1.json --check 150
+python -m tools.st .\zelda.nes all.json --split-delay 18
 ```
 
 Button scripts made with `echo ... > play.txt` in Windows PowerShell are

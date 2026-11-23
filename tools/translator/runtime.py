@@ -39,6 +39,8 @@ HOOKS = [
     "hook_interp",    # the interpreter starts at d7.w (code with no translation)
     "hook_untranslated",  # an opcode the interpreter cannot run: d7.w = address
     "hook_brk",       # BRK
+    "io_mmc1_5",      # a0.w = address, d7.b = value: the five MMC1 serial writes of
+                      # value, value>>1, ... value>>4 (STA/LSR A x4/STA)
 ]
 
 KEY_RAM = 0x40

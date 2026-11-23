@@ -338,6 +338,11 @@ class Translated:
                 io.bus.rmw_second_write = False
                 if a0 >= 0x8000:
                     self._set_bank()
+        elif name == "io_mmc1_5":
+            v = d7 & 0xFF
+            for i in range(5):
+                io.bus.write(a0, (v >> i) & 0xFF)
+            self._set_bank()
         elif name == "hook_s0_set":
             # sprite 0 is hit while the screen is drawn
             self.phase = "render"

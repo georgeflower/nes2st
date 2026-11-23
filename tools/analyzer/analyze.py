@@ -124,6 +124,10 @@ class Analysis:
         self.flow_check = (0, 0, [])
         self.effect_resolved = []  # (site, target loc)
         self.dropped_banks = {}    # site -> banks left out because the target is not code there
+        self.dropped = set()
+        self.droppers = set()
+        self.dropped_static = []
+        self._no_table = set()
         self._window_banks()
         fw = ", ".join(f"${k:04X} = {('b%d' % v) if v is not None else 'switched'}"
                        for k, v in self.fixed.items())
@@ -243,6 +247,18 @@ class Analysis:
 
         dropped = {parse_loc(s) for s in tr.get("dropped_returns", {})}
         self.dropped = dropped
+        # routines that throw their caller's return address away (jump-table
+        # helpers): every call to them does, also the calls no trace ran
+        self.droppers = set()
+        for site in dropped:
+            ins = self.decode(site)
+            if ins is not None and ins.mn == "JSR":
+                self.droppers |= set(self._site_targets("calls", site))
+                t = self.resolve(site, ins.target())
+                if t is not None:
+                    self.droppers.add(t)
+        self.dropped_static = []
+        self._no_table = set()
         work = [loc for loc, _ in seeds] + [l for l in self.instrs]
         seen = set()
         self.log.info("Following branches, jumps and calls to find code that did not run")
@@ -273,7 +289,9 @@ class Analysis:
         self.log.info(f"Found {len(self.instrs)} instructions ({n_static} never ran)")
 
         # jump tables placed after JSRs whose return address is dropped
-        self.log.info(f"Reading inline data after {len(dropped)} JSRs that never return")
+        self.log.info(f"Reading inline data after {len(dropped)} JSRs that never return"
+                      + (f" ({len(self.dropped_static)} found by their target, not traced)"
+                         if self.dropped_static else ""))
         for site in sorted(dropped):
             ins = self.instrs.get(site)
             if not ins or ins.mn != "JSR":
@@ -288,7 +306,7 @@ class Analysis:
                 self.entries[e].add("jump_table")
                 if e not in seen:
                     work.append(e)
-        while work:  # explore what the tables added
+        while work or (work := self._new_tables(seen)):  # explore what the tables added
             loc = work.pop()
             if loc in seen:
                 continue
@@ -331,6 +349,28 @@ class Analysis:
             for nxt in self.successors(ins, record=True):
                 if nxt not in seen:
                     work.append(nxt)
+            if not work:
+                work += self._new_tables(seen)
+
+    def _new_tables(self, seen):
+        """Jump tables after calls found to drop their return address while
+        exploring (calls to a known jump-table helper that no trace ran)."""
+        out = []
+        for site in self.dropped_static:
+            if site in self.jump_tables or site in self._no_table:
+                continue
+            ins = self.instrs.get(site)
+            entries = self._scan_table(site, ins) if ins else None
+            if not entries:
+                self._no_table.add(site)
+                continue
+            self.jump_tables[site] = entries
+            for e in entries:
+                if e[0] != "?":
+                    self.entries[e].add("jump_table")
+                    if e not in seen:
+                        out.append(e)
+        return out
 
     # -- bank in effect ------------------------------------------------------
     def bank_flow(self):
@@ -490,7 +530,11 @@ class Analysis:
             else:
                 out += self._site_targets("indirect_jumps", loc)
         elif mn == "JSR":
-            out += self._targets(ins, record)
+            ts = self._targets(ins, record)
+            out += ts
+            if loc not in self.dropped and any(t in self.droppers for t in ts):
+                self.dropped.add(loc)
+                self.dropped_static.append(loc)
             if loc not in self.dropped:
                 out.append(fall)
         elif mn == "RTS":

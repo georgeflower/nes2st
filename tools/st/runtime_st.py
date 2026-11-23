@@ -28,7 +28,7 @@ from tools.tracer.screen import NES_PALETTE
 
 SCREEN_BYTES = 32000
 STACK_SIZE = 8192
-SPOTS_BYTES = 2 + 64 * 16 * 2 * 2     # count + (sprite rows x 2 groups) offsets
+SPOTS_BYTES = 2 + 64 * 6              # count + a rectangle per sprite
 
 KEYS = {  # NES button bit: ST scan codes
     0x01: [0x2D, 0x1D],          # A: X, Control
@@ -62,7 +62,7 @@ def bss_layout():
            ("rowdirty", 64, 4), ("linecopy", 400, 4), ("spots", 2 * SPOTS_BYTES, 4),
            ("spot_list", 4, 4), ("spot_ptr", 4, 4), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
            ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1),
-           ("fatal_txt", 16, 2), ("last_interp", 2, 2)]
+           ("fatal_txt", 16, 2), ("last_interp", 2, 2), ("ap_ptr", 4, 4), ("fs_done", 1, 1)]
     out += [(n, 4, 4) for n in longs] + [(n, 2, 2) for n in words] + [(n, 1, 1) for n in bytes_]
     out += [(n, size, min(size, 4)) for n, size in sprite_bss()]
     out += [("screens", 2 * SCREEN_BYTES + 256, 4), ("bgbuf", SCREEN_BYTES, 4),
@@ -145,7 +145,7 @@ pmask:                  ; attribute palette -> plane 2 and 3 masks
 
 class StSource:
     def __init__(self, mapper, mapper_obj, chr_ram, prg_banks, fixed, entries, top=24,
-                 test=False):
+                 test=False, autoplay=None, split_delay=2):
         self.mapper = mapper          # iNES mapper number
         self.m = mapper_obj           # the tracer's mapper object, at power-on
         self.chr_ram = chr_ram
@@ -154,6 +154,8 @@ class StSource:
         self.entries = entries        # name -> (label or None, 6502 address)
         self.top = top
         self.test = test
+        self.autoplay = autoplay      # [(frame, buttons)] played instead of the keys
+        self.split_delay = split_delay  # lines from sprite 0's top to where the split shows
 
     # ------------------------------------------------------------------------
     def entry(self, name, how):
@@ -308,6 +310,7 @@ start:
     move.w  #${mir[3]:X},nt_map+6
     bsr.w   frame_start
     st      pal_dirty
+{"    move.l  #autoplay,ap_ptr" if self.autoplay else ""}
 {os_vectors}
     moveq   #0,d0
     moveq   #0,d1
@@ -415,7 +418,7 @@ fatal:
 
     # ------------------------------------------------------------------------
     def hooks(self):
-        return """
+        return f"""
 ; ---------------------------------------------------------------------------
 ; hooks called by the translated code
 ; ---------------------------------------------------------------------------
@@ -435,6 +438,18 @@ nmi_waits:
     move.w  #$770,d0            ; yellow: the NMI handler waits for a frame
     bra.w   fatal
 
+; a sprite 0 wait inside the NMI handler: its vblank work is done and the
+; picture starts here (Zelda does its status bar split in the NMI while it
+; scrolls)
+nmi_frame_start:
+    tst.b   in_nmi
+    beq.s   .no
+    tst.b   fs_done
+    bne.s   .no
+    bra.w   frame_start
+.no:
+    rts
+
 hook_idle:
     tst.b   in_nmi
     bne.s   nmi_waits
@@ -448,6 +463,7 @@ hook_vblank:
     rts
 
 hook_s0_set:                    ; sprite 0 is hit: the split
+    bsr.s   nmi_frame_start
     sf      phase
     move.b  #$40,d7
     tst.b   split_flag
@@ -457,13 +473,14 @@ hook_s0_set:                    ; sprite 0 is hit: the split
     move.l  d6,-(sp)
     moveq   #0,d6
     move.b  oam,d6
-    addq.w  #2,d6
+    addi.w  #{self.split_delay},d6
     move.w  d6,split_y
     move.l  (sp)+,d6
 .done:
     rts
 
 hook_s0_clear:
+    bsr.s   nmi_frame_start
     tst.b   in_nmi
     bne.s   .now
     tst.b   phase
@@ -831,6 +848,10 @@ io_write:
     def mapper_code(self):
         nmask = self.prg_banks - 1
         tail = f"""
+; io_mmc1_5: a0.w = address, d7.b = value: the five serial writes a
+; STA/LSR A/.../STA sequence makes, in one go
+io_mmc1_5:
+{{mmc1_5}}
 ; set_bank: d6.b = 16 KB bank at $8000 -> a3, VARS
 set_bank:
     andi.w  #{nmask},d6
@@ -856,6 +877,28 @@ mir_tab:
     dc.w 0,0,0,0, $400,$400,$400,$400, 0,$400,0,$400, 0,0,$400,$400
 """
         if self.mapper == 1:
+            mmc1_5 = """    tst.b   d7
+    bmi.s   .slow               ; bit 7: a reset in the first write
+    cmpi.b  #$10,mmc1_shift
+    bne.s   .slow               ; a load already under way
+    movem.l d5-d6/a0-a1,-(sp)
+    moveq   #$1F,d5
+    and.b   d7,d5
+    move.b  #$10,mmc1_shift
+    bsr.w   mmc1_full
+    movem.l (sp)+,d5-d6/a0-a1
+    rts
+.slow:
+    movem.l d0-d1,-(sp)
+    move.b  d7,d0
+    moveq   #4,d1
+.lp:
+    move.b  d0,d7
+    bsr.w   io_write
+    lsr.b   #1,d0
+    dbra    d1,.lp
+    movem.l (sp)+,d0-d1
+    rts"""
             body = """mapper_write:
     tst.b   rmw2
     bne.w   .out
@@ -898,6 +941,33 @@ mir_tab:
 .r2:
     move.b  d5,mmc1_chr1
 .apply:
+    bsr.w   mmc1_apply
+.out:
+    movem.l (sp)+,d5-d6/a0-a1
+    rts
+
+; mmc1_full: d5 = the 5-bit value, a0 = address: load the register it picks
+mmc1_full:
+    move.w  a0,d6
+    rol.w   #3,d6
+    andi.w  #3,d6
+    beq.s   .r0
+    cmpi.b  #1,d6
+    beq.s   .r1
+    cmpi.b  #2,d6
+    beq.s   .r2
+    move.b  d5,mmc1_prg
+    bra.s   mmc1_apply
+.r0:
+    move.b  d5,mmc1_ctrl
+    bra.s   mmc1_apply
+.r1:
+    move.b  d5,mmc1_chr0
+    bra.s   mmc1_apply
+.r2:
+    move.b  d5,mmc1_chr1
+; mmc1_apply: mirroring and the bank at $8000 from the registers
+mmc1_apply:
     move.b  mmc1_ctrl,d6
     bsr.w   set_mirroring
     move.b  mmc1_ctrl,d5
@@ -913,10 +983,7 @@ mir_tab:
 .m32:
     andi.b  #$0E,d6             ; 32 KB mode
 .set:
-    bsr.w   set_bank
-.out:
-    movem.l (sp)+,d5-d6/a0-a1
-    rts
+    bra.w   set_bank
 """
         elif self.mapper == 2:
             body = """mapper_write:
@@ -945,6 +1012,18 @@ mir_tab:
     movem.l (sp)+,d5-d6/a0-a1
     rts
 """
+        if self.mapper != 1:
+            mmc1_5 = """    movem.l d0-d1,-(sp)
+    move.b  d7,d0
+    moveq   #4,d1
+.lp:
+    move.b  d0,d7
+    bsr.w   io_write
+    lsr.b   #1,d0
+    dbra    d1,.lp
+    movem.l (sp)+,d0-d1
+    rts"""
+        tail = tail.replace("{mmc1_5}", mmc1_5)
         return "\n; ---------------------------------------------------------------------------\n" \
                "; mapper\n; ---------------------------------------------------------------------------\n" \
                + body + tail
@@ -961,6 +1040,32 @@ mir_tab:
         for bit, jb in JOY.items():
             n = bit.bit_length() - 1
             pad += [f"    btst    #{jb},d1", f"    beq.s   .j{n}", f"    bset    #{n},d0", f".j{n}:"]
+        if self.autoplay:
+            ev = sorted((min(f, 0xFFFE), m) for f, m in self.autoplay)
+            if not ev or ev[0][0] > 0:
+                ev.insert(0, (0, 0))
+            pad += ["    move.l  ap_ptr,a0           ; a recording plays instead of the keys",
+                    "    move.l  frames,d1",
+                    "    cmpi.l  #$FFFE,d1",
+                    "    bcc.s   .apdone",
+                    ".ap:",
+                    "    cmpi.w  #$FFFF,4(a0)",
+                    "    beq.s   .aplast",
+                    "    cmp.w   4(a0),d1",
+                    "    bcs.s   .apcur",
+                    "    addq.l  #4,a0",
+                    "    bra.s   .ap",
+                    ".aplast:",
+                    "    cmp.w   (a0),d1",
+                    "    bhi.s   .apdone",
+                    ".apcur:",
+                    "    move.l  a0,ap_ptr",
+                    "    move.w  2(a0),d0",
+                    ".apdone:"]
+            self._ap_table = "autoplay:\n" + "\n".join(
+                f"    dc.w    {f},{m}" for f, m in ev) + "\n    dc.w    $FFFF,0\n"
+        else:
+            self._ap_table = ""
         pad += ["    move.b  d0,pad_state", "    rts"]
         if self.test:
             wait = """test_pad:
@@ -1000,6 +1105,7 @@ frame_pass:
     bsr.w   wait_tick
     bsr.w   read_pad
     addq.l  #1,frames
+    sf      fs_done
     btst    #7,ppu_ctrl
     beq.s   .nonmi
     bset    #7,ppu_status
@@ -1012,13 +1118,17 @@ frame_pass:
     sf      in_nmi
     andi.b  #$3F,ppu_status
 .nonmi:
+    tst.b   fs_done
+    bne.s   .fsd
     bsr.w   frame_start
+.fsd:
     st      phase
     movem.l (sp)+,d0-d7/a0-a6
     rts
 
 ; frame_start: the scroll the next frame starts with
 frame_start:
+    st      fs_done
     move.b  ppu_ctrl,top_ctrl
     move.b  ppu_mask,top_mask
     move.b  ppu_finex,top_finex
@@ -1030,6 +1140,7 @@ frame_start:
 {wait}
 
 {chr(10).join(pad)}
+{self._ap_table}
 """
 
     # ------------------------------------------------------------------------
@@ -1123,7 +1234,7 @@ render_frame:
     move.l  spot_ptr,d0
     sub.l   a0,d0
     subq.l  #2,d0
-    lsr.l   #1,d0
+    divu    #6,d0
     move.w  d0,(a0)
     move.l  scr_back,d0
     move.l  scr_front,scr_back
@@ -1215,11 +1326,26 @@ restore_spots:
     lea     bgbuf,a0
     move.l  scr_back,a2
     move.w  (a1)+,d1
-    bra.s   .in
+    bra.w   .in
 .lp:
-    move.w  (a1)+,d0
+    move.w  (a1)+,d0            ; group A
+    move.w  (a1)+,d2            ; rows - 1
+    move.w  (a1)+,d3            ; group B, or -1
+    bmi.s   .one
+.two:
     move.l  0(a0,d0.w),0(a2,d0.w)
     move.l  4(a0,d0.w),4(a2,d0.w)
+    move.l  0(a0,d3.w),0(a2,d3.w)
+    move.l  4(a0,d3.w),4(a2,d3.w)
+    addi.w  #160,d0
+    addi.w  #160,d3
+    dbra    d2,.two
+    bra.s   .in
+.one:
+    move.l  0(a0,d0.w),0(a2,d0.w)
+    move.l  4(a0,d0.w),4(a2,d0.w)
+    addi.w  #160,d0
+    dbra    d2,.one
 .in:
     dbra    d1,.lp
     rts
@@ -1644,14 +1770,60 @@ nearest:
 
     # ------------------------------------------------------------------------
     def sprites(self):
+        variants = []
+        table = []
+        for pal0 in (0, 1):
+            for mode in (0, 1, 2):          # 0: on a byte, 1: shifted, 2: shifted into two bytes
+                for hflip in (0, 1):
+                    n = len(table)
+                    table.append(f"    dc.l    .v{n}")
+                    v = [f".v{n}:", f".v{n}r:",
+                         "    moveq   #0,d5", "    move.b  (a4)+,d5",
+                         "    moveq   #0,d2", "    move.b  0(a0,d5.w),d2",
+                         "    moveq   #0,d3", "    move.b  8(a0,d5.w),d3"]
+                    if hflip:
+                        v += ["    addi.w  #1024,d2", "    move.b  0(a1,d2.w),d2", "    andi.w  #$FF,d2",
+                              "    addi.w  #1024,d3", "    move.b  0(a1,d3.w),d3", "    andi.w  #$FF,d3"]
+                    v += ["    move.w  d2,d4", "    or.w    d3,d4", f"    beq.w   .v{n}s"]
+                    if pal0:
+                        v += ["    moveq   #0,d6", "    move.b  d2,d6", "    lsl.w   #8,d6",
+                              "    move.b  d3,d6"]
+                    else:
+                        v += ["    move.w  d2,d5", "    and.w   d3,d5", "    lsl.w   #2,d5",
+                              "    move.l  0(a1,d5.w),d6", "    and.l   8(a6),d6",
+                              "    move.w  d3,d5", "    not.w   d5", "    and.w   d2,d5",
+                              "    lsl.w   #2,d5", "    move.l  0(a1,d5.w),d5", "    and.l   0(a6),d5",
+                              "    or.l    d5,d6", "    not.w   d2", "    and.w   d3,d2",
+                              "    lsl.w   #2,d2", "    move.l  0(a1,d2.w),d5", "    and.l   4(a6),d5",
+                              "    or.l    d5,d6"]
+                    v += ["    lsl.w   #2,d4", "    move.l  0(a1,d4.w),d4"]
+                    if mode == 0:
+                        v += ["    not.l   d4", "    movep.l 0(a2),d5", "    and.l   d4,d5",
+                              "    or.l    d6,d5", "    movep.l d5,0(a2)"]
+                    else:
+                        v += ["    move.l  d6,d2", "    lsr.l   d0,d2", "    and.l   12(a6),d2",
+                              "    move.l  d4,d3", "    lsr.l   d0,d3", "    and.l   12(a6),d3",
+                              "    not.l   d3", "    movep.l 0(a2),d5", "    and.l   d3,d5",
+                              "    or.l    d2,d5", "    movep.l d5,0(a2)"]
+                    if mode == 2:
+                        v += ["    lsl.l   d1,d6", "    and.l   16(a6),d6", "    lsl.l   d1,d4",
+                              "    and.l   16(a6),d4", "    not.l   d4", "    movep.l 0(a3),d5",
+                              "    and.l   d4,d5", "    or.l    d6,d5", "    movep.l d5,0(a3)"]
+                    v += [f".v{n}s:", "    lea     160(a2),a2"]
+                    if mode == 2:
+                        v += ["    lea     160(a3),a3"]
+                    v += [f"    dbra    d7,.v{n}r", "    bra.w   .next"]
+                    variants += v
         return """
 ; ---------------------------------------------------------------------------
 ; sprites
 ; ---------------------------------------------------------------------------
+; Each sprite is drawn by one of 12 loops (palette 0 or another; on a byte,
+; shifted, or shifted across two bytes; flipped or not), and leaves one
+; rectangle in the spot list so the background can be put back.
 draw_sprites:
     move.l  #oam+252,sp_oam     ; sprite 63 first: lower numbers end up in front
     move.w  #63,sp_n
-    move.l  spot_ptr,a5
     lea     rep_tab,a1
     lea     sp_par,a6
 .spr:
@@ -1685,7 +1857,6 @@ draw_sprites:
     subi.w  #TOP,d0
     mulu    #160,d0
     move.l  d0,sp_line
-    ; pattern address
     moveq   #0,d2
     move.b  1(a0),d2
     move.b  2(a0),d3            ; attributes
@@ -1709,8 +1880,7 @@ draw_sprites:
     add.w   d2,d5
     lea     chr,a0
     adda.w  d5,a0
-    ; row offsets: 8 or 16 high, flipped or not
-    lea     rowtab,a4
+    lea     rowtab,a4           ; row offsets: 8 or 16 high, flipped or not
     moveq   #0,d5
     cmpi.w  #16,d6
     bne.s   .t8
@@ -1722,15 +1892,14 @@ draw_sprites:
 .nv:
     add.w   d1,d5
     adda.w  d5,a4
-    ; flags and colours
-    moveq   #0,d5
+    moveq   #0,d5               ; loop number: hflip + 2 * mode + 6 * palette 0
     btst    #6,d3
     beq.s   .nh
     moveq   #1,d5
 .nh:
     andi.w  #3,d3
     bne.s   .pq
-    ori.b   #2,d5               ; palette 0: planes 2 and 3 straight from the tile
+    addq.w  #6,d5
     bra.s   .pdone
 .pq:
     mulu    #12,d3
@@ -1740,7 +1909,6 @@ draw_sprites:
     move.l  (a2)+,4(a6)
     move.l  (a2),8(a6)
 .pdone:
-    ; shift, columns
     move.w  d4,d0
     andi.w  #7,d0               ; shift
     moveq   #8,d1
@@ -1758,6 +1926,8 @@ draw_sprites:
     move.w  d4,d3
     andi.w  #1,d3
     add.w   d2,d3               ; offset A
+    move.w  d2,20(a6)           ; group A
+    move.w  #-1,22(a6)          ; group B: none
     addq.w  #1,d4               ; column B
     move.w  d4,d2
     lsr.w   #1,d2
@@ -1766,114 +1936,44 @@ draw_sprites:
     andi.w  #1,d6
     add.w   d2,d6               ; offset B
     tst.w   d0
-    beq.s   .nob
+    beq.s   .m0
     cmpi.w  #36,d4
-    bcc.s   .nob
-    ori.b   #4,d5               ; right part drawn
-    move.w  d3,d4
-    andi.w  #$FFF8,d4
-    cmp.w   d2,d4
-    beq.s   .nob
-    ori.b   #8,d5               ; ... in another group: its own spot
-.nob:
-    move.b  d5,24(a6)
+    bcc.s   .m1
+    addq.w  #4,d5               ; mode 2
+    cmp.w   20(a6),d2
+    beq.s   .grp
+    move.w  d2,22(a6)
+    bra.s   .grp
+.m1:
+    addq.w  #2,d5               ; mode 1
+.m0:
+.grp:
     move.l  sp_line,d4
-    move.w  d3,d5
-    andi.w  #$FFF8,d5
-    add.w   d4,d5
-    move.w  d5,20(a6)           ; spot A
+    move.l  spot_ptr,a5         ; the rectangle: group A, rows, group B
+    move.w  20(a6),d2
     add.w   d4,d2
-    move.w  d2,22(a6)           ; spot B
+    move.w  d2,(a5)+
+    move.w  d7,(a5)+
+    move.w  22(a6),d2
+    bmi.s   .nb
+    add.w   d4,d2
+.nb:
+    move.w  d2,(a5)+
+    move.l  a5,spot_ptr
     move.l  scr_back,a2
     adda.l  d4,a2
     lea     0(a2,d6.w),a3
     adda.w  d3,a2
-.row:
-    moveq   #0,d5
-    move.b  (a4)+,d5
-    moveq   #0,d2
-    move.b  0(a0,d5.w),d2       ; low plane
-    moveq   #0,d3
-    move.b  8(a0,d5.w),d3       ; high plane
-    btst    #0,24(a6)
-    beq.s   .rh
-    addi.w  #1024,d2            ; rev_tab follows rep_tab
-    move.b  0(a1,d2.w),d2
-    andi.w  #$FF,d2
-    addi.w  #1024,d3
-    move.b  0(a1,d3.w),d3
-    andi.w  #$FF,d3
-.rh:
-    move.w  d2,d4
-    or.w    d3,d4               ; opaque pixels
-    beq.w   .rnext
-    btst    #1,24(a6)
-    beq.s   .gen
-    moveq   #0,d6               ; palette 0: planes 0, 0, low, high
-    move.b  d2,d6
-    lsl.w   #8,d6
-    move.b  d3,d6
-    bra.s   .draw
-.gen:
-    move.w  d2,d5
-    and.w   d3,d5               ; colour 3
     lsl.w   #2,d5
-    move.l  0(a1,d5.w),d6
-    and.l   8(a6),d6
-    move.w  d3,d5
-    not.w   d5
-    and.w   d2,d5               ; colour 1
-    lsl.w   #2,d5
-    move.l  0(a1,d5.w),d5
-    and.l   0(a6),d5
-    or.l    d5,d6
-    not.w   d2
-    and.w   d3,d2               ; colour 2
-    lsl.w   #2,d2
-    move.l  0(a1,d2.w),d5
-    and.l   4(a6),d5
-    or.l    d5,d6
-.draw:
-    lsl.w   #2,d4
-    move.l  0(a1,d4.w),d4       ; mask in all four planes
-    move.l  d6,d2
-    lsr.l   d0,d2
-    and.l   12(a6),d2
-    move.l  d4,d3
-    lsr.l   d0,d3
-    and.l   12(a6),d3
-    not.l   d3
-    movep.l 0(a2),d5
-    and.l   d3,d5
-    or.l    d2,d5
-    movep.l d5,0(a2)
-    btst    #2,24(a6)
-    beq.s   .rnext
-    lsl.l   d1,d6
-    and.l   16(a6),d6
-    lsl.l   d1,d4
-    and.l   16(a6),d4
-    not.l   d4
-    movep.l 0(a3),d5
-    and.l   d4,d5
-    or.l    d6,d5
-    movep.l d5,0(a3)
-.rnext:
-    move.w  20(a6),(a5)+        ; where to put the background back next time
-    btst    #3,24(a6)
-    beq.s   .r1s
-    move.w  22(a6),(a5)+
-.r1s:
-    addi.w  #160,20(a6)
-    addi.w  #160,22(a6)
-    lea     160(a2),a2
-    lea     160(a3),a3
-    dbra    d7,.row
+    lea     .vtab,a5
+    move.l  0(a5,d5.w),a5
+    jmp     (a5)
+.vtab:
+""" + "\n".join(table) + "\n" + "\n".join(variants) + """
 .next:
     subq.l  #4,sp_oam
     subq.w  #1,sp_n
     bpl.w   .spr
-    move.l  a5,spot_ptr
     rts
 rowtab:                         ; pattern byte of each row: 8 / 8 flipped / 16 / 16 flipped
     dc.b 0,1,2,3,4,5,6,7,0,0,0,0,0,0,0,0

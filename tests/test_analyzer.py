@@ -143,3 +143,50 @@ class AnalyzerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UntracedTableCallTest(unittest.TestCase):
+    """A call to a jump-table helper that no trace ran still drops its
+    return address: the words after it are a table, not code."""
+
+    def test_untraced_call_to_table_helper(self):
+        from tests.romgen import Asm, ines
+        a = Asm(0xC000)
+        L, op = a.label, a.op
+        L("reset"); op("SEI"); op("LDX", "imm", 0xFF); op("TXS")
+        op("LDA", "imm", 0)
+        L("traced_call"); op("JSR", "abs", "tablejump")
+        a.word("t0")
+        L("t0"); op("LDA", "imm", 1); op("BEQ", "rel", "never")
+        L("idle"); op("JMP", "abs", "idle")
+        L("never"); op("LDA", "imm", 1)
+        L("untraced_call"); op("JSR", "abs", "tablejump")
+        a.word("u0", "u1")
+        L("u0"); op("INC", "zp", 0x10); op("JMP", "abs", "idle")
+        L("u1"); op("INC", "zp", 0x11); op("JMP", "abs", "idle")
+        L("tablejump")
+        op("ASL", "acc"); op("TAY")
+        op("PLA"); op("STA", "zp", 0x00); op("PLA"); op("STA", "zp", 0x01)
+        op("INY"); op("LDA", "indy", 0x00); op("STA", "zp", 0x02)
+        op("INY"); op("LDA", "indy", 0x00); op("STA", "zp", 0x03)
+        op("JMP", "ind", 0x0002)
+        L("nmi"); op("RTI")
+        code = a.assemble()
+        bank = bytearray(0x4000)
+        bank[:len(code)] = code
+        lab = a.labels
+        bank[0x3FFA:] = bytes([lab["nmi"] & 255, lab["nmi"] >> 8, lab["reset"] & 255,
+                               lab["reset"] >> 8, lab["nmi"] & 255, lab["nmi"] >> 8])
+        from tests.romgen import ines as mk
+        rom = mk([bytes(bank)], 0)
+        nes = NES(rom)
+        t = Tracer(nes)
+        for _ in range(5):
+            nes.run_frame()
+        an = Analysis(rom, t.to_json()).run()
+        site = ("b0", lab["untraced_call"])
+        self.assertIn(site, an.dropped)
+        self.assertEqual(sorted(an.jump_tables[site]), [("b0", lab["u0"]), ("b0", lab["u1"])])
+        self.assertIn(("b0", lab["u1"]), an.instrs)
+        # the table words are not decoded as code
+        self.assertNotIn(("b0", lab["untraced_call"] + 3), an.instrs)
