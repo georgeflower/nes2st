@@ -250,12 +250,19 @@ class TranslatorTest(unittest.TestCase):
     def test_interpreter_test_rom(self):
         rom, _ = build_rom()
         tr = trace_of(rom)
+        near = []
         for n in (1, 2, 3):
             with self.subTest(omit_every=n):
-                res = run(rom, tr, 8, lambda f: 0, built=build(rom, tr, omit_every=n))
+                built = build(rom, tr, omit_every=n)
+                # branches to untranslated code go through a jmp: the stubs
+                # sit after all the code, out of branch range in a big game
+                src = built[1].source
+                near.append(".near:" in src)
+                res = run(rom, tr, 8, lambda f: 0, built=built)
                 self.assertIsNone(res.error)
                 self.assertTrue(res.ok, "\n".join(res.lines))
                 self.assertGreater(res.interp_count, 0)
+        self.assertTrue(any(near))
 
     def test_interpreter_random_instructions(self):
         # everything but the busy-waits left to the interpreter

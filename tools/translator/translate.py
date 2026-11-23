@@ -572,7 +572,14 @@ class Translator:
             self.o(test)
         if not when_set:
             cond = INVERT[cond]
-        self.o(f"b{cond}.w {self.lbl(tgt)}")
+        label = self.lbl(tgt)
+        if label in self.stubs:
+            # the stubs sit after all the code, maybe out of branch range
+            self.o(f"b{INVERT[cond]}.s .near")
+            self.o(f"jmp {label}")
+            self.lines.append(".near:")
+        else:
+            self.o(f"b{cond}.w {label}")
 
     def _targets(self, ins):
         return sorted(self.an._call_targets(ins))
