@@ -196,7 +196,9 @@ code with the same buttons, and RAM is compared after every NMI.
 - Both sides log the last writer of every RAM byte, so a difference names
   the 6502 instruction on each side.
 - `--omit-every N` leaves every Nth instruction untranslated, so the
-  interpreter runs it: a test of the interpreter on a real game. The tests
+  interpreter runs it: a test of the interpreter on a real game (Zelda with
+  every third instruction left out: 9000 frames match, 22 million 6502
+  instructions interpreted, entered from 256 places). The tests
   run the random instruction programs entirely through the interpreter.
 - Unicorn 2 aborts on the first instruction that reads the old flags (addx,
   btst) until SR has been written once; the bench writes SR at start.
