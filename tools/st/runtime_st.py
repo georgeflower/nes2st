@@ -28,6 +28,7 @@ from tools.tracer.screen import NES_PALETTE
 
 SCREEN_BYTES = 32000
 STACK_SIZE = 8192
+SPOTS_BYTES = 2 + 64 * 16 * 2 * 2     # count + (sprite rows x 2 groups) offsets
 
 KEYS = {  # NES button bit: ST scan codes
     0x01: [0x2D, 0x1D],          # A: X, Control
@@ -57,10 +58,15 @@ def bss_layout():
     out = [("vars", 16, 4), ("nes_ram", 0x800, 4), ("wram", 0x2000, 4), ("chr", 0x2000, 4),
            ("ntram", 0x800, 4), ("oam", 256, 4), ("nes_pal", 32, 4), ("linebuf", 34 * 4, 4),
            ("tiles", 34 * 6, 4), ("keys", 128, 4), ("pend_pal", 32, 4), ("old_pal", 32, 4),
-           ("spr_sel", 48, 4), ("nt_map", 8, 4)]
+           ("spr_sel", 48, 4), ("nt_map", 8, 4), ("cur_par", 20, 4), ("last_par", 20, 4),
+           ("rowdirty", 64, 4), ("linecopy", 400, 4), ("spots", 2 * SPOTS_BYTES, 4),
+           ("spot_list", 4, 4), ("spot_ptr", 4, 4), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
+           ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1),
+           ("fatal_txt", 16, 2), ("last_interp", 2, 2)]
     out += [(n, 4, 4) for n in longs] + [(n, 2, 2) for n in words] + [(n, 1, 1) for n in bytes_]
-    out += [(n, size, size) for n, size in sprite_bss()]
-    out += [("screens", 2 * SCREEN_BYTES + 256, 4), ("stack", STACK_SIZE, 4)]
+    out += [(n, size, min(size, 4)) for n, size in sprite_bss()]
+    out += [("screens", 2 * SCREEN_BYTES + 256, 4), ("bgbuf", SCREEN_BYTES, 4),
+            ("stack", STACK_SIZE, 4)]
     return out
 
 
@@ -92,6 +98,9 @@ def _dc(kind, values, per_line=16):
     return "\n".join(out)
 
 
+FONT_BYTES = [56, 68, 76, 84, 100, 68, 56, 0, 16, 48, 16, 16, 16, 16, 56, 0, 56, 68, 4, 24, 32, 64, 124, 0, 120, 4, 4, 56, 4, 4, 120, 0, 8, 24, 40, 72, 124, 8, 8, 0, 124, 64, 120, 4, 4, 68, 56, 0, 24, 32, 64, 120, 68, 68, 56, 0, 124, 4, 8, 16, 32, 32, 32, 0, 56, 68, 68, 56, 68, 68, 56, 0, 56, 68, 68, 60, 4, 8, 48, 0, 56, 68, 68, 124, 68, 68, 68, 0, 120, 68, 68, 120, 68, 68, 120, 0, 56, 68, 64, 64, 64, 68, 56, 0, 112, 72, 68, 68, 68, 72, 112, 0, 124, 64, 64, 120, 64, 64, 124, 0, 124, 64, 64, 120, 64, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+
 def tables():
     rev = [int(f"{i:08b}"[::-1], 2) for i in range(256)]
     rep = [i * 0x01010101 for i in range(256)]
@@ -110,10 +119,10 @@ def tables():
 ; ---- tables ----------------------------------------------------------------
 st_rgb:                 ; NES colour -> ST colour
 {_dc("w", [st_colour(i) for i in range(64)])}
-rev_tab:                ; bit-reversed bytes (sprite horizontal flip)
-{_dc("b", rev)}
 rep_tab:                ; byte repeated into a long
 {_dc("l", rep, 8)}
+rev_tab:                ; bit-reversed bytes (sprite horizontal flip); must follow rep_tab
+{_dc("b", rev)}
 sel_tab:                ; colour 0-15 -> long with $FF in the byte of each set plane
 {_dc("l", sel, 8)}
 spr_ma:                 ; sprite shift: mask of the left byte's part
@@ -126,6 +135,8 @@ bg_m2:                  ; ... next byte's bits
 {_dc("l", m2, 8)}
 pal_mirror:             ; palette address -> palette byte ($10/$14/$18/$1C mirror $00...)
 {_dc("b", palmir)}
+font:                   ; 0-9, A-F, space (8x8)
+{_dc("b", FONT_BYTES)}
 pmask:                  ; attribute palette -> plane 2 and 3 masks
     dc.b $00,$00,$FF,$00,$00,$FF,$FF,$FF
     even
@@ -296,6 +307,7 @@ start:
     move.w  #${mir[2]:X},nt_map+4
     move.w  #${mir[3]:X},nt_map+6
     bsr.w   frame_start
+    st      pal_dirty
 {os_vectors}
     moveq   #0,d0
     moveq   #0,d1
@@ -325,17 +337,80 @@ clear_bss:
 
 {exit_}
 
-; a hook found something it cannot do: colour 0 shows which, Esc quits.
-; d7.w (the 6502 address, where there is one) is kept in fatal_pc.
+; a hook found something it cannot do: colour 0 shows which, and the top
+; line shows the 6502 address, where the interpreter was last entered, and
+; the bank at $8000. Esc quits.
 fatal:
     move.w  d7,fatal_pc
     move.w  d0,fatal_col
     move.w  #$2300,sr
+    lea     fatal_txt,a0
+    move.w  fatal_pc,d0
+    bsr.w   .hex4
+    move.b  #16,(a0)+
+    move.w  last_interp,d0
+    bsr.w   .hex4
+    move.b  #16,(a0)+
+    moveq   #0,d0
+    move.b  cur_bank,d0
+    lsl.w   #8,d0
+    bsr.w   .hex2
+    move.l  scr_front,a2
+    bsr.w   .text
+    move.l  scr_back,a2
+    bsr.w   .text
+    move.l  scr_front,d0
+    lsr.l   #8,d0
+    move.b  d0,$ffff8203.w
+    lsr.w   #8,d0
+    move.b  d0,$ffff8201.w
 .lp:
     move.w  fatal_col,$ffff8240.w
+    move.w  #$777,$ffff825e.w
     tst.b   quit
     beq.s   .lp
     bra.w   exit
+.hex4:
+    bsr.w   .hex2
+.hex2:
+    rol.w   #4,d0
+    moveq   #15,d1
+    and.w   d0,d1
+    move.b  d1,(a0)+
+    rol.w   #4,d0
+    moveq   #15,d1
+    and.w   d0,d1
+    move.b  d1,(a0)+
+    rts
+.text:                          ; 12 characters in colour 15 at the top left
+    lea     fatal_txt,a0
+    moveq   #0,d2               ; column
+.ch:
+    moveq   #0,d0
+    move.b  (a0)+,d0
+    lsl.w   #3,d0
+    lea     font,a1
+    adda.w  d0,a1
+    move.w  d2,d1
+    lsr.w   #1,d1
+    lsl.w   #3,d1
+    move.w  d2,d0
+    andi.w  #1,d0
+    add.w   d0,d1
+    lea     0(a2,d1.w),a3
+    moveq   #7,d3
+.row:
+    move.b  (a1)+,d0
+    move.b  d0,(a3)
+    move.b  d0,2(a3)
+    move.b  d0,4(a3)
+    move.b  d0,6(a3)
+    lea     160(a3),a3
+    dbra    d3,.row
+    addq.w  #1,d2
+    cmpi.w  #12,d2
+    bne.s   .ch
+    rts
 """
 
     # ------------------------------------------------------------------------
@@ -345,6 +420,7 @@ fatal:
 ; hooks called by the translated code
 ; ---------------------------------------------------------------------------
 hook_interp:
+    move.w  d7,last_interp      ; shown if the game stops
     rts
 
 hook_untranslated:
@@ -401,8 +477,8 @@ hook_s0_clear:
 
     # ------------------------------------------------------------------------
     def ppu(self):
-        chr_write = "" if self.chr_ram else """    cmpi.w  #$2000,d5
-    bcs.s   .w7i"""
+        pad_hook = "    bsr.w   test_pad\n" if self.test else ""
+        chr_write = "" if self.chr_ram else "    bra.s   .w7i      ; CHR ROM" 
         return f"""
 ; ---------------------------------------------------------------------------
 ; PPU registers, controller, OAM DMA
@@ -643,13 +719,46 @@ io_write:
     bsr.w   vram_ptr
     cmpi.w  #$3F00,d5
     bcs.s   .w7n
-    move.b  d7,d5
+    move.b  d7,d5               ; palette
     andi.b  #$3F,d5
+    cmp.b   (a0),d5
+    beq.s   .w7i
     move.b  d5,(a0)
+    st      pal_dirty
     bra.s   .w7i
 .w7n:
+    cmp.b   (a0),d7
+    beq.s   .w7i                ; same as before: nothing to redraw
+    cmpi.w  #$2000,d5
+    bcc.s   .w7nt
 {chr_write}
-    move.b  d7,(a0)
+    move.b  d7,(a0)             ; pattern table
+    st      chr_dirty
+    bra.s   .w7i
+.w7nt:
+    move.b  d7,(a0)             ; nametable: mark its row (attributes: 4 rows)
+    move.l  a0,d6
+    subi.l  #ntram,d6
+    move.w  d6,d5
+    andi.w  #$3FF,d5
+    lea     rowdirty,a1
+    st      any_dirty
+    cmpi.w  #$3C0,d5
+    bcc.s   .w7at
+    lsr.w   #5,d6
+    st      0(a1,d6.w)
+    bra.s   .w7i
+.w7at:
+    andi.w  #$400,d6
+    lsr.w   #5,d6               ; page * 32
+    subi.w  #$3C0,d5
+    lsr.w   #3,d5
+    lsl.w   #2,d5               ; first of 4 rows
+    add.w   d5,d6
+    st      0(a1,d6.w)
+    st      1(a1,d6.w)
+    st      2(a1,d6.w)
+    st      3(a1,d6.w)
 .w7i:
     bsr.w   v_inc
     bra.w   .out
@@ -658,7 +767,7 @@ io_write:
     beq.s   .dma
     cmpi.w  #$4016,d6
     bne.w   .out
-    moveq   #1,d5
+{pad_hook}    moveq   #1,d5
     and.b   d7,d5
     move.b  d5,pad_strobe
     beq.w   .out
@@ -698,6 +807,16 @@ io_write:
     lea     oam,a1
     moveq   #0,d5
     move.b  ppu_oamaddr,d5
+    bne.s   .dslow
+    moveq   #15,d6              ; OAM address 0 (the usual case): longs
+.dfast:
+    move.l  (a0)+,(a1)+
+    move.l  (a0)+,(a1)+
+    move.l  (a0)+,(a1)+
+    move.l  (a0)+,(a1)+
+    dbra    d6,.dfast
+    bra.s   .out
+.dslow:
     move.w  #255,d6
 .dl:
     move.b  (a0)+,0(a1,d5.w)
@@ -844,7 +963,12 @@ mir_tab:
             pad += [f"    btst    #{jb},d1", f"    beq.s   .j{n}", f"    bset    #{n},d0", f".j{n}:"]
         pad += ["    move.b  d0,pad_state", "    rts"]
         if self.test:
-            wait = """wait_tick:
+            wait = """test_pad:
+    rts
+test_nmi_done:
+    rts
+
+wait_tick:
     addq.l  #1,tick
     bsr.w   vbl_work
     bsr.w   vbl_work
@@ -884,6 +1008,7 @@ frame_pass:
     movem.l (sp),d0-d7/a0-a6
     subq.b  #3,d6
 {self.entry("nmi", "jsr")}
+{"    bsr.w   test_nmi_done" if self.test else ""}
     sf      in_nmi
     andi.b  #$3F,ppu_status
 .nonmi:
@@ -915,28 +1040,128 @@ frame_start:
 ; drawing the background
 ; ---------------------------------------------------------------------------
 TOP     equ {top}
+PAR_LONGS equ 5
+SPOTS_BYTES equ {SPOTS_BYTES}
 
 render_frame:
+    tst.b   pal_dirty
+    beq.s   .pal
+    sf      pal_dirty
+    bsr.w   build_palette
+.pal:
+    bsr.w   frame_params
+    ; anything that moves the whole picture: draw every line again
+    lea     cur_par,a0
+    lea     last_par,a1
+    moveq   #PAR_LONGS-1,d0
+.cmp:
+    move.l  (a0)+,d1
+    cmp.l   (a1)+,d1
+    dbne    d0,.cmp
+    beq.s   .same
+    st      bg_full
+    lea     cur_par,a0
+    lea     last_par,a1
+    moveq   #PAR_LONGS-1,d0
+.cp:
+    move.l  (a0)+,(a1)+
+    dbra    d0,.cp
+.same:
+    tst.b   chr_dirty
+    beq.s   .chr
+    st      bg_full
+.chr:
+    tst.b   cur_par             ; background on?
+    beq.s   .nobg
+    move.w  cur_par+4,rg_v      ; top part: frame-start scroll
+    clr.w   rg_y
+    move.w  cur_par+2,rg_y1
+    move.b  cur_par+6,rg_fx
+    move.b  cur_par+7,rg_ctrl
+    bsr.w   bg_region
+    tst.b   cur_par+1
+    beq.s   .bgdone
+    move.w  cur_par+8,rg_v      ; below the split
+    move.w  cur_par+2,rg_y
+    move.w  #240,rg_y1
+    move.b  cur_par+10,rg_fx
+    move.b  cur_par+11,rg_ctrl
+    bsr.w   bg_region
+    bra.s   .bgdone
+.nobg:
+    tst.b   bg_full
+    beq.s   .bgdone
+    bsr.w   clear_bg
+.bgdone:
+    sf      bg_full
+    sf      chr_dirty
+    lea     rowdirty,a0
+    moveq   #15,d0
+.rd:
+    clr.l   (a0)+
+    dbra    d0,.rd
+    sf      any_dirty
+    ; the back screen: take the sprites off, copy changed lines, sprites on
 .wf:
     tst.b   flip_state          ; the back screen may still be on show
     bne.s   .wf
-    bsr.w   build_palette
-    btst    #3,top_mask
-    beq.w   .nobg
+    bsr.w   restore_spots
+    bsr.w   copy_lines
+    lea     spots,a0
+    tst.b   back_idx
+    beq.s   .s0
+    lea     SPOTS_BYTES(a0),a0
+.s0:
+    move.l  a0,spot_list
+    clr.w   (a0)+
+    move.l  a0,spot_ptr
+    btst    #4,top_mask
+    beq.s   .show
+    bsr.w   draw_sprites
+.show:
+    move.l  spot_list,a0        ; how many spots were saved
+    move.l  spot_ptr,d0
+    sub.l   a0,d0
+    subq.l  #2,d0
+    lsr.l   #1,d0
+    move.w  d0,(a0)
+    move.l  scr_back,d0
+    move.l  scr_front,scr_back
+    move.l  d0,scr_front
+    move.l  d0,pend_base
+    not.b   back_idx
+    lsr.l   #8,d0               ; the shifter takes the new address at the next VBL,
+    move.b  d0,$ffff8203.w      ; and the VBL sets the colours with it
+    lsr.w   #8,d0
+    move.b  d0,$ffff8201.w
+    move.b  #1,flip_state
+    rts
+
+; frame_params: what decides where every line of the picture comes from
+;  +0 bg on  +1 split  +2 split line  +4 v  +6 fine x  +7 ctrl&$10 (top)
+;  +8 v  +10 fine x  +11 ctrl&$10 (below the split)  +12 nametable map
+frame_params:
+    lea     cur_par,a0
+    moveq   #8,d0
+    and.b   top_mask,d0
+    move.b  d0,(a0)
+    sf      1(a0)
+    move.w  #240,2(a0)
+    move.w  top_t,4(a0)
+    move.b  top_finex,6(a0)
+    moveq   #$10,d0
+    and.b   top_ctrl,d0
+    move.b  d0,7(a0)
+    clr.l   8(a0)
+    move.l  nt_map,12(a0)
+    move.l  nt_map+4,16(a0)
     tst.b   split_flag
-    beq.w   .whole
-    move.w  split_y,d0
-    cmpi.w  #240,d0
-    bcc.w   .whole
-    ; top part: frame-start scroll
-    move.w  top_t,rg_v
-    clr.w   rg_y
-    move.w  d0,rg_y1
-    move.b  top_finex,rg_fx
-    move.b  top_ctrl,rg_ctrl
-    bsr.w   bg_region
-    ; bottom part: the scroll written after the split
+    beq.s   .done
     move.w  split_y,d1
+    cmpi.w  #240,d1
+    bcc.s   .done
+    st      1(a0)
+    move.w  d1,2(a0)
     tst.b   wrote2006
     beq.s   .cont
     move.w  v2006,d4
@@ -952,39 +1177,17 @@ render_frame:
     move.w  ppu_t,d0
     andi.w  #$041F,d0
     or.w    d0,d4
-    move.w  d4,rg_v
-    move.w  split_y,rg_y
-    move.w  #240,rg_y1
-    move.b  ppu_finex,rg_fx
-    move.b  ppu_ctrl,rg_ctrl
-    bsr.w   bg_region
-    bra.s   .spr
-.whole:
-    move.w  top_t,rg_v
-    clr.w   rg_y
-    move.w  #240,rg_y1
-    move.b  top_finex,rg_fx
-    move.b  top_ctrl,rg_ctrl
-    bsr.w   bg_region
-    bra.s   .spr
-.nobg:
-    bsr.w   clear_nes
-.spr:
-    btst    #4,top_mask
-    beq.s   .show
-    bsr.w   draw_sprites
-.show:
-    move.l  scr_back,d0
-    move.l  scr_front,scr_back
-    move.l  d0,scr_front
-    move.l  d0,pend_base
-    move.b  #2,flip_state
+    move.w  d4,8(a0)
+    move.b  ppu_finex,10(a0)
+    moveq   #$10,d0
+    and.b   ppu_ctrl,d0
+    move.b  d0,11(a0)
+.done:
     rts
 
-; clear_nes: the NES part of the back screen to colour 0
-clear_nes:
-    move.l  scr_back,a0
-    lea     16(a0),a0
+; clear_bg: the NES part of the background picture to colour 0
+clear_bg:
+    lea     bgbuf+16,a0
     move.w  #199,d1
     moveq   #0,d0
 .lp:
@@ -994,6 +1197,62 @@ clear_nes:
     dbra    d2,.c
     lea     32(a0),a0
     dbra    d1,.lp
+    lea     linecopy,a0
+    move.w  #99,d1
+    moveq   #-1,d0
+.m:
+    move.l  d0,(a0)+
+    dbra    d1,.m
+    rts
+
+; restore_spots: the background back where sprites were drawn on this screen
+restore_spots:
+    lea     spots,a1
+    tst.b   back_idx
+    beq.s   .s0
+    lea     SPOTS_BYTES(a1),a1
+.s0:
+    lea     bgbuf,a0
+    move.l  scr_back,a2
+    move.w  (a1)+,d1
+    bra.s   .in
+.lp:
+    move.w  (a1)+,d0
+    move.l  0(a0,d0.w),0(a2,d0.w)
+    move.l  4(a0,d0.w),4(a2,d0.w)
+.in:
+    dbra    d1,.lp
+    rts
+
+; copy_lines: lines of the background that changed since this screen was shown
+copy_lines:
+    lea     linecopy,a1
+    tst.b   back_idx
+    beq.s   .s0
+    lea     200(a1),a1
+.s0:
+    lea     bgbuf+16,a0
+    move.l  scr_back,a2
+    lea     16(a2),a2
+    move.w  #199,d7
+.lp:
+    tst.b   (a1)+
+    beq.s   .next
+    clr.b   -1(a1)
+    move.l  a0,a3
+    move.l  a2,a4
+    movem.l (a3)+,d0-d6/a5
+    movem.l d0-d6/a5,(a4)
+    movem.l (a3)+,d0-d6/a5
+    movem.l d0-d6/a5,32(a4)
+    movem.l (a3)+,d0-d6/a5
+    movem.l d0-d6/a5,64(a4)
+    movem.l (a3)+,d0-d6/a5
+    movem.l d0-d6/a5,96(a4)
+.next:
+    lea     160(a0),a0
+    lea     160(a2),a2
+    dbra    d7,.lp
     rts
 
 ; inc_y: d4.w = v, moved down one line as the PPU does. Uses d0.
@@ -1025,6 +1284,11 @@ inc_y:
 ; bg_region: NES lines rg_y..rg_y1-1 starting with v = rg_v, fine x rg_fx,
 ; pattern table from rg_ctrl
 bg_region:
+    tst.b   bg_full             ; nothing changed: nothing to do
+    bne.s   .work
+    tst.b   any_dirty
+    beq.w   .done
+.work:
     move.w  #$FFFF,rg_key
     move.w  rg_v,d4
     move.w  rg_y,d1
@@ -1048,19 +1312,70 @@ bg_region:
     move.w  rg_y,d1
     cmp.w   rg_y1,d1
     bcc.w   .done
-    subi.w  #TOP,d1
-    mulu    #160,d1
-    move.l  scr_back,a2
-    adda.l  d1,a2
-    lea     16(a2),a2
-    move.l  a2,rg_dest
     move.w  rg_v,d4
     move.w  d4,d0
     andi.w  #$0FFF,d0
     cmp.w   rg_key,d0
-    beq.s   .same
-    move.w  d0,rg_key
+    beq.w   .known
+    move.w  d0,rg_key           ; a new tile row: redraw it?
+    st      rg_draw
+    tst.b   bg_full
+    bne.w   .tiles
+    move.w  d4,d0
+    lsr.w   #5,d0
+    andi.w  #31,d0
+    cmpi.w  #30,d0
+    bcc.s   .clean
+    move.w  d4,d2
+    lsr.w   #8,d2
+    lsr.w   #1,d2
+    andi.w  #6,d2
+    lea     nt_map,a0
+    lea     rowdirty,a1
+    move.w  0(a0,d2.w),d3
+    lsr.w   #5,d3
+    add.w   d0,d3
+    tst.b   0(a1,d3.w)
+    bne.w   .tiles
+    eori.w  #2,d2
+    move.w  0(a0,d2.w),d3
+    lsr.w   #5,d3
+    add.w   d0,d3
+    tst.b   0(a1,d3.w)
+    bne.w   .tiles
+.clean:
+    sf      rg_draw
+    move.w  d4,d0               ; skip the rest of this tile row
+    rol.w   #4,d0
+    andi.w  #7,d0
+    moveq   #8,d2
+    sub.w   d0,d2               ; lines left in the row
+    move.w  rg_y1,d3
+    sub.w   rg_y,d3
+    cmp.w   d3,d2
+    bcc.w   .done               ; the region ends first
+    add.w   d2,rg_y
+    ori.w   #$7000,d4
+    bsr.w   inc_y
+    move.w  d4,rg_v
+    bra.w   .line
+.tiles:
     bsr.w   build_tiles
+    bra.s   .go
+.known:
+    tst.b   rg_draw
+    beq.w   .next
+.go:
+    move.w  rg_y,d1
+    subi.w  #TOP,d1
+    lea     linecopy,a0
+    st      0(a0,d1.w)
+    lea     200(a0),a0
+    st      0(a0,d1.w)
+    mulu    #160,d1
+    lea     bgbuf+16,a2
+    adda.l  d1,a2
+    move.l  a2,rg_dest
 .same:
     move.w  rg_v,d5
     rol.w   #4,d5
@@ -1334,193 +1649,237 @@ nearest:
 ; sprites
 ; ---------------------------------------------------------------------------
 draw_sprites:
-    lea     oam+252,a6          ; sprite 63 first: lower numbers end up in front
-    moveq   #63,d7
+    move.l  #oam+252,sp_oam     ; sprite 63 first: lower numbers end up in front
+    move.w  #63,sp_n
+    move.l  spot_ptr,a5
+    lea     rep_tab,a1
+    lea     sp_par,a6
 .spr:
+    move.l  sp_oam,a0
     moveq   #0,d0
-    move.b  (a6),d0
+    move.b  (a0),d0
     addq.w  #1,d0               ; top line
     cmpi.w  #240,d0
     bcc.w   .next
-    movem.l d7/a6,-(sp)
-    move.w  d0,sp_y
-    move.b  1(a6),sp_tile
-    move.b  2(a6),sp_attr
-    moveq   #0,d0
-    move.b  3(a6),d0
-    addi.w  #32,d0
-    move.w  d0,sp_x
-    moveq   #8,d0
+    moveq   #8,d6
     btst    #5,top_ctrl
     beq.s   .h8
-    moveq   #16,d0
+    moveq   #16,d6
 .h8:
-    move.w  d0,sp_h
-    ; colours: spr_sel + palette * 12
-    moveq   #3,d0
-    and.b   sp_attr,d0
-    mulu    #12,d0
-    lea     spr_sel,a0
-    adda.w  d0,a0
-    move.l  (a0)+,sp_sel1
-    move.l  (a0)+,sp_sel2
-    move.l  (a0),sp_sel3
-    ; shift and its masks
-    move.w  sp_x,d0
-    andi.w  #7,d0
-    move.w  d0,sp_sh
-    lsl.w   #2,d0
-    lea     spr_ma,a0
-    move.l  0(a0,d0.w),sp_ma
-    lea     spr_mb,a0
-    move.l  0(a0,d0.w),sp_mb
-    ; screen byte offsets of the two columns
-    move.w  sp_x,d0
-    lsr.w   #3,d0
-    move.w  d0,d1
-    lsr.w   #1,d1
-    lsl.w   #3,d1
-    andi.w  #1,d0
-    add.w   d0,d1
-    move.w  d1,sp_cola
-    move.w  sp_x,d0
-    addq.w  #8,d0
-    lsr.w   #3,d0
-    move.w  d0,sp_colbn
-    move.w  d0,d1
-    lsr.w   #1,d1
-    lsl.w   #3,d1
-    andi.w  #1,d0
-    add.w   d0,d1
-    move.w  d1,sp_colb
-    clr.w   sp_r
-.row:
-    move.w  sp_r,d0
-    cmp.w   sp_h,d0
-    bcc.w   .done
-    move.w  sp_y,d1
-    add.w   d0,d1               ; NES line
-    cmpi.w  #240,d1
-    bcc.w   .done
-    cmpi.w  #TOP,d1
-    bcs.w   .rnext
-    cmpi.w  #TOP+200,d1
-    bcc.w   .done
-    ; pattern row
-    btst    #7,sp_attr
-    beq.s   .nv
-    move.w  sp_h,d2
-    subq.w  #1,d2
+    move.w  #TOP,d1             ; first row on the ST screen
+    sub.w   d0,d1
+    bpl.s   .r0
+    moveq   #0,d1
+.r0:
+    move.w  #TOP+200,d2         ; rows to draw
     sub.w   d0,d2
-    move.w  d2,d0
-.nv:                            ; d0 = row in the sprite
+    cmp.w   d6,d2
+    ble.s   .r1
+    move.w  d6,d2
+.r1:
+    sub.w   d1,d2
+    ble.w   .next
+    subq.w  #1,d2
+    move.w  d2,d7
+    add.w   d1,d0
+    subi.w  #TOP,d0
+    mulu    #160,d0
+    move.l  d0,sp_line
+    ; pattern address
     moveq   #0,d2
-    move.b  sp_tile,d2
-    cmpi.w  #16,sp_h
-    bne.s   .s8
-    move.w  d2,d3
-    andi.w  #1,d3
-    lsl.w   #8,d3
-    lsl.w   #4,d3               ; $1000 for odd tiles
-    andi.w  #$FE,d2
-    btst    #3,d0
-    beq.s   .t16
-    addq.w  #1,d2
-.t16:
-    andi.w  #7,d0
-    bra.s   .pat
-.s8:
-    moveq   #0,d3
-    btst    #3,top_ctrl
-    beq.s   .pat
-    move.w  #$1000,d3
-.pat:
-    lsl.w   #4,d2
-    add.w   d2,d3
-    add.w   d0,d3
-    lea     chr,a0
-    adda.w  d3,a0
-    moveq   #0,d2
-    moveq   #0,d3
-    move.b  (a0),d2             ; low plane
-    move.b  8(a0),d3            ; high plane
-    btst    #6,sp_attr
-    beq.s   .nh
-    lea     rev_tab,a0
-    move.b  0(a0,d2.w),d2
-    move.b  0(a0,d3.w),d3
-.nh:
-    move.w  d2,d4
-    or.w    d3,d4               ; opaque
-    beq.w   .rnext
-    lea     rep_tab,a1
+    move.b  1(a0),d2
+    move.b  2(a0),d3            ; attributes
+    moveq   #0,d4
+    move.b  3(a0),d4
+    addi.w  #32,d4              ; ST x
+    cmpi.w  #16,d6
+    bne.s   .p8
     move.w  d2,d5
-    and.w   d3,d5               ; colour 3
-    move.w  d3,d6
-    not.w   d6
-    and.w   d2,d6               ; colour 1
-    not.w   d2
-    and.w   d3,d2               ; colour 2
-    lsl.w   #2,d6
-    move.l  0(a1,d6.w),d6
-    and.l   sp_sel1,d6
-    lsl.w   #2,d2
-    move.l  0(a1,d2.w),d2
-    and.l   sp_sel2,d2
-    or.l    d2,d6
-    lsl.w   #2,d5
-    move.l  0(a1,d5.w),d5
-    and.l   sp_sel3,d5
-    or.l    d5,d6               ; d6 = the four planes
-    lsl.w   #2,d4
-    move.l  0(a1,d4.w),d4       ; d4 = the mask in every plane
-    ; screen line
-    subi.w  #TOP,d1
-    mulu    #160,d1
-    move.l  scr_back,a2
-    adda.l  d1,a2
-    move.w  sp_sh,d0
-    ; left byte
-    move.l  d6,d2
-    lsr.l   d0,d2
-    and.l   sp_ma,d2
-    move.l  d4,d3
-    lsr.l   d0,d3
-    and.l   sp_ma,d3
-    not.l   d3
-    move.w  sp_cola,d1
-    lea     0(a2,d1.w),a0
-    movep.l 0(a0),d1
-    and.l   d3,d1
-    or.l    d2,d1
-    movep.l d1,0(a0)
-    ; right byte, if any and still inside the NES picture
-    tst.w   d0
-    beq.s   .rnext
-    cmpi.w  #36,sp_colbn
-    bcc.s   .rnext
+    andi.w  #1,d5
+    ror.w   #4,d5               ; odd tiles: $1000
+    andi.w  #$FE,d2
+    bra.s   .pt
+.p8:
+    moveq   #0,d5
+    btst    #3,top_ctrl
+    beq.s   .pt
+    move.w  #$1000,d5
+.pt:
+    lsl.w   #4,d2
+    add.w   d2,d5
+    lea     chr,a0
+    adda.w  d5,a0
+    ; row offsets: 8 or 16 high, flipped or not
+    lea     rowtab,a4
+    moveq   #0,d5
+    cmpi.w  #16,d6
+    bne.s   .t8
+    moveq   #32,d5
+.t8:
+    btst    #7,d3
+    beq.s   .nv
+    addi.w  #16,d5
+.nv:
+    add.w   d1,d5
+    adda.w  d5,a4
+    ; flags and colours
+    moveq   #0,d5
+    btst    #6,d3
+    beq.s   .nh
+    moveq   #1,d5
+.nh:
+    andi.w  #3,d3
+    bne.s   .pq
+    ori.b   #2,d5               ; palette 0: planes 2 and 3 straight from the tile
+    bra.s   .pdone
+.pq:
+    mulu    #12,d3
+    lea     spr_sel,a2
+    adda.w  d3,a2
+    move.l  (a2)+,0(a6)
+    move.l  (a2)+,4(a6)
+    move.l  (a2),8(a6)
+.pdone:
+    ; shift, columns
+    move.w  d4,d0
+    andi.w  #7,d0               ; shift
     moveq   #8,d1
     sub.w   d0,d1
+    move.w  d0,d2
+    lsl.w   #2,d2
+    lea     spr_ma,a2
+    move.l  0(a2,d2.w),12(a6)
+    lea     spr_mb,a2
+    move.l  0(a2,d2.w),16(a6)
+    lsr.w   #3,d4               ; column A
+    move.w  d4,d2
+    lsr.w   #1,d2
+    lsl.w   #3,d2
+    move.w  d4,d3
+    andi.w  #1,d3
+    add.w   d2,d3               ; offset A
+    addq.w  #1,d4               ; column B
+    move.w  d4,d2
+    lsr.w   #1,d2
+    lsl.w   #3,d2               ; group of B
+    move.w  d4,d6
+    andi.w  #1,d6
+    add.w   d2,d6               ; offset B
+    tst.w   d0
+    beq.s   .nob
+    cmpi.w  #36,d4
+    bcc.s   .nob
+    ori.b   #4,d5               ; right part drawn
+    move.w  d3,d4
+    andi.w  #$FFF8,d4
+    cmp.w   d2,d4
+    beq.s   .nob
+    ori.b   #8,d5               ; ... in another group: its own spot
+.nob:
+    move.b  d5,24(a6)
+    move.l  sp_line,d4
+    move.w  d3,d5
+    andi.w  #$FFF8,d5
+    add.w   d4,d5
+    move.w  d5,20(a6)           ; spot A
+    add.w   d4,d2
+    move.w  d2,22(a6)           ; spot B
+    move.l  scr_back,a2
+    adda.l  d4,a2
+    lea     0(a2,d6.w),a3
+    adda.w  d3,a2
+.row:
+    moveq   #0,d5
+    move.b  (a4)+,d5
+    moveq   #0,d2
+    move.b  0(a0,d5.w),d2       ; low plane
+    moveq   #0,d3
+    move.b  8(a0,d5.w),d3       ; high plane
+    btst    #0,24(a6)
+    beq.s   .rh
+    addi.w  #1024,d2            ; rev_tab follows rep_tab
+    move.b  0(a1,d2.w),d2
+    andi.w  #$FF,d2
+    addi.w  #1024,d3
+    move.b  0(a1,d3.w),d3
+    andi.w  #$FF,d3
+.rh:
+    move.w  d2,d4
+    or.w    d3,d4               ; opaque pixels
+    beq.w   .rnext
+    btst    #1,24(a6)
+    beq.s   .gen
+    moveq   #0,d6               ; palette 0: planes 0, 0, low, high
+    move.b  d2,d6
+    lsl.w   #8,d6
+    move.b  d3,d6
+    bra.s   .draw
+.gen:
+    move.w  d2,d5
+    and.w   d3,d5               ; colour 3
+    lsl.w   #2,d5
+    move.l  0(a1,d5.w),d6
+    and.l   8(a6),d6
+    move.w  d3,d5
+    not.w   d5
+    and.w   d2,d5               ; colour 1
+    lsl.w   #2,d5
+    move.l  0(a1,d5.w),d5
+    and.l   0(a6),d5
+    or.l    d5,d6
+    not.w   d2
+    and.w   d3,d2               ; colour 2
+    lsl.w   #2,d2
+    move.l  0(a1,d2.w),d5
+    and.l   4(a6),d5
+    or.l    d5,d6
+.draw:
+    lsl.w   #2,d4
+    move.l  0(a1,d4.w),d4       ; mask in all four planes
+    move.l  d6,d2
+    lsr.l   d0,d2
+    and.l   12(a6),d2
+    move.l  d4,d3
+    lsr.l   d0,d3
+    and.l   12(a6),d3
+    not.l   d3
+    movep.l 0(a2),d5
+    and.l   d3,d5
+    or.l    d2,d5
+    movep.l d5,0(a2)
+    btst    #2,24(a6)
+    beq.s   .rnext
     lsl.l   d1,d6
-    and.l   sp_mb,d6
+    and.l   16(a6),d6
     lsl.l   d1,d4
-    and.l   sp_mb,d4
+    and.l   16(a6),d4
     not.l   d4
-    move.w  sp_colb,d1
-    lea     0(a2,d1.w),a0
-    movep.l 0(a0),d1
-    and.l   d4,d1
-    or.l    d6,d1
-    movep.l d1,0(a0)
+    movep.l 0(a3),d5
+    and.l   d4,d5
+    or.l    d6,d5
+    movep.l d5,0(a3)
 .rnext:
-    addq.w  #1,sp_r
-    bra.w   .row
-.done:
-    movem.l (sp)+,d7/a6
+    move.w  20(a6),(a5)+        ; where to put the background back next time
+    btst    #3,24(a6)
+    beq.s   .r1s
+    move.w  22(a6),(a5)+
+.r1s:
+    addi.w  #160,20(a6)
+    addi.w  #160,22(a6)
+    lea     160(a2),a2
+    lea     160(a3),a3
+    dbra    d7,.row
 .next:
-    subq.l  #4,a6
-    dbra    d7,.spr
+    subq.l  #4,sp_oam
+    subq.w  #1,sp_n
+    bpl.w   .spr
+    move.l  a5,spot_ptr
     rts
+rowtab:                         ; pattern byte of each row: 8 / 8 flipped / 16 / 16 flipped
+    dc.b 0,1,2,3,4,5,6,7,0,0,0,0,0,0,0,0
+    dc.b 7,6,5,4,3,2,1,0,0,0,0,0,0,0,0,0
+    dc.b 0,1,2,3,4,5,6,7,16,17,18,19,20,21,22,23
+    dc.b 23,22,21,20,19,18,17,16,7,6,5,4,3,2,1,0
 """
 
     # ------------------------------------------------------------------------
@@ -1534,14 +1893,7 @@ draw_sprites:
 vbl_work:
     tst.b   flip_state
     beq.s   .done
-    cmpi.b  #2,flip_state
-    bne.s   .one
     movem.l d0/a0-a1,-(sp)
-    move.l  pend_base,d0
-    lsr.l   #8,d0
-    move.b  d0,$ffff8203.w
-    lsr.w   #8,d0
-    move.b  d0,$ffff8201.w
     lea     pend_pal,a0
     lea     $ffff8240.w,a1
     moveq   #7,d0
@@ -1549,8 +1901,7 @@ vbl_work:
     move.l  (a0)+,(a1)+
     dbra    d0,.c
     movem.l (sp)+,d0/a0-a1
-.one:
-    subq.b  #1,flip_state
+    sf      flip_state
 .done:
     rts
 
@@ -1616,6 +1967,4 @@ ikbd_len:                       ; bytes after the headers $F6-$FF
 
 
 def sprite_bss():
-    return [("sp_y", 2), ("sp_x", 2), ("sp_h", 2), ("sp_r", 2), ("sp_sh", 2), ("sp_cola", 2),
-            ("sp_colb", 2), ("sp_colbn", 2), ("sp_sel1", 4), ("sp_sel2", 4), ("sp_sel3", 4),
-            ("sp_ma", 4), ("sp_mb", 4), ("sp_tile", 1), ("sp_attr", 1)]
+    return [("sp_oam", 4), ("sp_line", 4), ("sp_par", 28), ("sp_n", 2)]

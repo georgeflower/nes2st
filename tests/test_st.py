@@ -1,6 +1,7 @@
 """The Atari ST program: PRG layout, disk image, and the 68000 PPU and
 renderer run in Unicorn against the tracer's picture of the same frame."""
 import os
+import shutil
 import struct
 import tempfile
 import unittest
@@ -14,6 +15,8 @@ from tools.st.runtime_st import st_colour
 from tools.tracer.nes import NES
 from tools.tracer.screen import FrameState, render
 
+TOS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                   "emutos-512k-0.9.12", "etos512k.img")
 PALETTE = [0x0F, 0x16, 0x27, 0x18, 0x0F, 0x1A, 0x2A, 0x0A, 0x0F, 0x12, 0x22, 0x32,
            0x0F, 0x14, 0x24, 0x34,
            0x0F, 0x30, 0x21, 0x11, 0x0F, 0x16, 0x2A, 0x32, 0x0F, 0x27, 0x0A, 0x14,
@@ -32,7 +35,7 @@ SPRITES = [(40, 5, 0x00, 60), (80, 5, 0x41, 100), (120, 6, 0x82, 13), (150, 6, 0
            (60, 6, 0xC1, 129), (100, 5, 0x02, 0)]
 
 
-def picture_rom(scroll_x=0, scroll_y=5, split_x=None):
+def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False):
     a = Asm(0xC000)
     L, op = a.label, a.op
     L("reset")
@@ -80,14 +83,47 @@ def picture_rom(scroll_x=0, scroll_y=5, split_x=None):
         L("wnmi"); op("LDA", "zp", 0x11); op("BEQ", "rel", "wnmi")
         op("JMP", "abs", "main")
     L("nmi")
-    op("PHA")
     op("INC", "zp", 0x11)
+    if moving:
+        # a tile a frame, an attribute byte every 4th, two sprites move,
+        # the scroll changes every 8th frame
+        op("LDA", "zp", 0x12); op("CLC"); op("ADC", "imm", 1); op("CMP", "imm", 30)
+        op("BNE", "rel", "rowok"); op("LDA", "imm", 0)
+        L("rowok"); op("STA", "zp", 0x12)
+        op("LDA", "zp", 0x13); op("CLC"); op("ADC", "imm", 7); op("AND", "imm", 31)
+        op("STA", "zp", 0x13)
+        op("LDA", "abs", 0x2002)
+        op("LDA", "zp", 0x12); op("LSR", "acc"); op("LSR", "acc"); op("LSR", "acc")
+        op("CLC"); op("ADC", "imm", 0x20); op("STA", "abs", 0x2006)
+        op("LDA", "zp", 0x12); op("AND", "imm", 7)
+        for _ in range(5):
+            op("ASL", "acc")
+        op("ORA", "zp", 0x13); op("STA", "abs", 0x2006)
+        op("LDA", "zp", 0x11); op("AND", "imm", 3); op("CLC"); op("ADC", "imm", 3)
+        op("STA", "abs", 0x2007)
+        op("LDA", "zp", 0x11); op("AND", "imm", 3); op("BNE", "rel", "noattr")
+        op("LDA", "imm", 0x23); op("STA", "abs", 0x2006)
+        op("LDA", "zp", 0x11); op("LSR", "acc"); op("LSR", "acc"); op("AND", "imm", 0x3F)
+        op("ORA", "imm", 0xC0); op("STA", "abs", 0x2006)
+        op("LDA", "zp", 0x11); op("STA", "abs", 0x2007)
+        L("noattr")
+        op("INC", "abs", 0x0207); op("INC", "abs", 0x0207); op("INC", "abs", 0x0207)
+        op("INC", "abs", 0x0208); op("INC", "abs", 0x0208)
+        op("LDA", "zp", 0x11); op("LSR", "acc"); op("LSR", "acc"); op("LSR", "acc")
+        op("STA", "zp", 0x14); op("ASL", "acc"); op("ASL", "acc"); op("CLC")
+        op("ADC", "zp", 0x14); op("STA", "zp", 0x15)
+        op("LDA", "imm", 2); op("STA", "abs", 0x4014)
+        op("LDA", "abs", 0x2002)
+        op("LDA", "zp", 0x15); op("STA", "abs", 0x2005)
+        op("LDA", "imm", scroll_y); op("STA", "abs", 0x2005)
+        op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+        op("RTI")
     op("LDA", "imm", 2); op("STA", "abs", 0x4014)
     op("LDA", "abs", 0x2002)
     op("LDA", "imm", scroll_x); op("STA", "abs", 0x2005)
     op("LDA", "imm", scroll_y); op("STA", "abs", 0x2005)
     op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
-    op("PLA"); op("RTI")
+    op("RTI")
     L("irq"); op("RTI")
     L("paldata"); a.byte(*PALETTE)
     L("tiledata"); a.byte(*[b for t in TILES for b in t])
@@ -149,6 +185,95 @@ class StTest(unittest.TestCase):
 
     def test_picture_split_from_top(self):
         self.check_picture(5, 9, top=0, split_x=40)
+
+    def check_moving(self, split_x=None, frames=40):
+        rom = picture_rom(0, 5, split_x, moving=True)
+        top = 24
+        prog = build_program(rom, trace_of(rom, 10), top=top, test=True)
+        h = StHarness(prog)
+        nes = NES(rom)
+        for k in range(frames):
+            h.run_frames(1)
+            c = h.peek("nes_ram", 1, 0x11)[0]
+            if c < 2:
+                continue
+            while nes.bus.ram[0x11] != c:
+                nes.run_frame()
+            st = FrameState(nes)
+            nes.ppu.log = []
+            nes.run_frame()
+            idx = render(st, nes.ppu.log)
+            back = st_colour(st.palette[0])
+            got = h.rgb()
+            for y in range(200):
+                for x in range(320):
+                    want = st_colour(idx[(y + top) * 256 + x - 32]) if 32 <= x < 288 else back
+                    if got[y * 320 + x] != want:
+                        path = os.path.join(tempfile.gettempdir(), "st_moving.png")
+                        h.save_png(path)
+                        self.fail(f"frame {k} (count {c}): x={x} y={y} ${got[y * 320 + x]:03X} "
+                                  f"not ${want:03X} (picture in {path})")
+
+    def test_moving_picture(self):
+        """Changing tiles, attributes, sprites and scroll: only what changed
+        is redrawn, and the result must still match every frame."""
+        self.check_moving()
+
+    def test_moving_picture_split(self):
+        self.check_moving(split_x=30)
+
+    def test_ram_matches_6502(self):
+        """The ST's own PPU, mapper and controller code against the 6502."""
+        from tests.test_tracer import build_rom
+        from tools.progress import Log
+        from tools.st.build import translate
+        from tools.st.compare import compare_run
+        for rom in (build_rom()[0], picture_rom(3, 5, 21)):
+            t = translate(rom, trace_of(rom, 10), Log(quiet=True))
+            ok, n, lines, _ = compare_run(rom, t, 100, lambda f: 0, Log(quiet=True))
+            self.assertTrue(ok, "\n".join(lines))
+
+    def test_fatal_reports_address(self):
+        """Code nobody traced that is not code: the program stops and says where."""
+        from tools.st.harness import HarnessError
+        a = Asm(0xC000)
+        L, op = a.label, a.op
+        L("reset"); op("SEI"); op("LDX", "imm", 0xFF); op("TXS")
+        op("LDA", "imm", 0x02); op("STA", "abs", 0x0400)
+        op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+        L("lp"); op("LDA", "zp", 0x10); op("BEQ", "rel", "lp")
+        op("LDA", "imm", 0); op("STA", "zp", 0x10)
+        op("INC", "zp", 0x11); op("LDA", "zp", 0x11); op("CMP", "imm", 30)
+        op("BNE", "rel", "lp"); op("JMP", "abs", 0x0400)
+        L("nmi"); op("INC", "zp", 0x10); op("RTI")
+        code = a.assemble()
+        bank = bytearray(0x4000)
+        bank[:len(code)] = code
+        lab = a.labels
+        bank[0x3FFA:] = bytes([lab["nmi"] & 255, lab["nmi"] >> 8, lab["reset"] & 255,
+                               lab["reset"] >> 8, lab["nmi"] & 255, lab["nmi"] >> 8])
+        rom = ines([bytes(bank)], 0)
+        h = StHarness(build_program(rom, trace_of(rom, 10), test=True))
+        with self.assertRaises(HarnessError) as cm:
+            h.run_frames(60)
+        self.assertIn("$0400", str(cm.exception))
+
+    @unittest.skipUnless(shutil.which("hatari") and os.path.exists(TOS), "needs hatari and EmuTOS")
+    def test_runs_in_hatari(self):
+        from tools.st import hatari
+        rom = picture_rom(0, 5, 30, moving=True)
+        prog = build_program(rom, trace_of(rom, 10))
+        d = tempfile.mkdtemp()
+        prg = os.path.join(d, "MOV.PRG")
+        with open(prg, "wb") as f:
+            f.write(prog.prg_bytes())
+        with open(os.path.join(d, "MOV.sym"), "w") as f:
+            for k, v in prog.syms.items():
+                if "." not in k:
+                    f.write(f"{v:08x} T {k}\n")
+        counts, prof, out = hatari.run(prg, os.path.join(d, "MOV.sym"), TOS, 600, 650)
+        self.assertEqual(len(counts), 2, out[-1500:])
+        self.assertGreater(counts[1] - counts[0], 10)    # more than 10 frames in 50 VBLs
 
     def test_prg_file(self):
         rom = picture_rom()

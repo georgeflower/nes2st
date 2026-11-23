@@ -9,7 +9,7 @@ import zlib
 
 from unicorn import Uc, UcError, UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, UC_HOOK_CODE
 from unicorn.m68k_const import UC_M68K_REG_PC, UC_M68K_REG_SR, UC_M68K_REG_A7, \
-    UC_M68K_REG_D7, UC_CPU_M68K_M68000
+    UC_M68K_REG_D7, UC_M68K_REG_D0, UC_CPU_M68K_M68000
 
 BASE = 0x10000
 MEM = 0x400000           # 4 MB is plenty
@@ -47,21 +47,57 @@ class StHarness:
         uc.hook_add(UC_HOOK_CODE, self._on_frame, begin=self.frame_addr, end=self.frame_addr)
         uc.hook_add(UC_HOOK_CODE, self._on_exit, begin=self.exit_addr, end=self.exit_addr)
         uc.hook_add(UC_HOOK_CODE, self._on_fatal, begin=self.fatal_addr, end=self.fatal_addr)
+        self.nmis = 0
+        self.sp_at_nmi = []
+        self.stop_at_nmi = None
+        self.pad_log = None
+        self.pad_i = 0
+        a = self.syms["test_nmi_done"]
+        uc.hook_add(UC_HOOK_CODE, self._on_nmi, begin=a, end=a)
+        a = self.syms["test_pad"]
+        uc.hook_add(UC_HOOK_CODE, self._on_pad, begin=a, end=a)
         uc.reg_write(UC_M68K_REG_SR, 0x2700)
         uc.reg_write(UC_M68K_REG_A7, 0x8000)
         self.pc = BASE
+        self._skip = None
 
     def _on_frame(self, uc, addr, size, user):
+        if addr == self._skip:      # resuming where the last run stopped
+            self._skip = None
+            return
         self.frames += 1
         if self.frames >= self.stop_at:
             uc.emu_stop()
 
+    def _on_nmi(self, uc, addr, size, user):
+        if addr == self._skip:      # resuming where the last run stopped
+            self._skip = None
+            return
+        self.nmis += 1
+        sp = uc.reg_read(UC_M68K_REG_A7)
+        self.sp_at_nmi.append(sp)
+        if self.stop_at_nmi is not None and self.nmis >= self.stop_at_nmi:
+            uc.emu_stop()
+
+    def _on_pad(self, uc, addr, size, user):
+        # replay the buttons the 6502 reference latched, in the same order
+        if self.pad_log is not None and self.pad_i < len(self.pad_log):
+            uc.mem_write(self.syms["pad_state"], bytes([self.pad_log[self.pad_i]]))
+            self.pad_i += 1
+
     def _on_exit(self, uc, addr, size, user):
+        if addr == self._skip:      # resuming where the last run stopped
+            self._skip = None
+            return
         self.exited = True
         uc.emu_stop()
 
     def _on_fatal(self, uc, addr, size, user):
         self.fatal = uc.reg_read(UC_M68K_REG_D7) & 0xFFFF
+        self.fatal_why = {0x700: "an opcode the interpreter cannot run (or data run as code)",
+                          0x707: "BRK", 0x770: "the NMI handler waited for a frame"}.get(
+            uc.reg_read(UC_M68K_REG_D0) & 0xFFFF, "?")
+        self.fatal_bank = self.peek("cur_bank", 1)[0]
         uc.emu_stop()
 
     def sym(self, name):
@@ -73,9 +109,43 @@ class StHarness:
     def peek(self, name, n, off=0):
         return bytes(self.uc.mem_read(self.sym(name) + off, n))
 
+    def run_nmis(self, n):
+        """Run until n more NMI handlers have finished."""
+        target = self.stop_at_nmi = self.nmis + n
+        self.stop_at = 1 << 60
+        try:
+            self._run()
+        finally:
+            self.stop_at_nmi = None
+        if self.nmis < target:
+            raise HarnessError(f"no NMI after {MAX_STEPS} instructions")
+
+    def stack_report(self):
+        """How deep the 68000 stack is at the end of each NMI handler. It
+        should be the same every frame; if it keeps going down, something
+        leaves return addresses behind and the stack will run out."""
+        if not self.sp_at_nmi:
+            return "no NMI ran"
+        top = self.syms["stack_top"]
+        used = [top - sp for sp in self.sp_at_nmi]
+        msg = (f"68000 stack in use at the NMI: {min(used)} to {max(used)} bytes "
+               f"(of {top - self.syms['stack']})")
+        if used[-1] > used[0] + 64:
+            msg += f"; it grew by {used[-1] - used[0]} bytes over {len(used)} NMIs"
+        return msg
+
+    def ram(self):
+        return self.peek("nes_ram", 0x800), self.peek("wram", 0x2000)
+
     def run_frames(self, n):
         """Run until n more frames have been drawn and shown."""
         self.stop_at = self.frames + n
+        self._run()
+        if self.frames < self.stop_at:
+            raise HarnessError(f"no frame after {MAX_STEPS} instructions")
+
+    def _run(self):
+        self._skip = self.pc
         try:
             self.uc.emu_start(self.pc, 0xFFFFFFFF, count=MAX_STEPS)
         except UcError as e:
@@ -83,11 +153,10 @@ class StHarness:
             raise HarnessError(f"68000 error {e} at ${pc - BASE:06X} (offset in the program)")
         self.pc = self.uc.reg_read(UC_M68K_REG_PC)
         if self.fatal is not None:
-            raise HarnessError(f"the program stopped: fatal at 6502 ${self.fatal:04X}")
+            raise HarnessError(f"the program stopped at 6502 ${self.fatal:04X} (bank "
+                               f"{self.fatal_bank} at $8000): {self.fatal_why}")
         if self.exited:
             raise HarnessError("the program quit")
-        if self.frames < self.stop_at:
-            raise HarnessError(f"no frame after {MAX_STEPS} instructions")
 
     def press(self, *scancodes, down=True):
         for c in scancodes:

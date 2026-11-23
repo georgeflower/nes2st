@@ -12,6 +12,11 @@ and writes:
   builds/ZELDA.PRG     the same program on its own (for Hatari's GEMDOS
                        drive, or copying to a real disk)
 
+--compare N runs a test build next to the tracer's 6502 for N NMIs (with
+--check-input buttons) and compares NES RAM after each, like the test bench
+but with the ST's own PPU, mapper and controller code. The first difference
+is printed with the 6502 instruction that wrote the byte.
+
 --check N first runs a test build of the program in Unicorn (no TOS) for N
 frames and saves pictures of the ST screen, to see that the game gets as
 far as its title screen before trying it in Hatari.
@@ -88,10 +93,28 @@ def check_run(rom, translated, args, log):
         prog_.done(f)
         h.save_png(os.path.join(args.shots_dir, "st_stopped.png"))
         log.info(f"Check stopped at frame {f + 1}: {e}")
+        log.info(h.stack_report())
         return False
     prog_.done(args.check)
     log.info(f"Check: {args.check} frames ran; pictures in {args.shots_dir}")
+    log.info(h.stack_report())
     return True
+
+
+def buttons_from(args, log):
+    from tools.tracer.__main__ import load_input
+    events = []
+    if args.check_input:
+        events, _ = load_input(args.check_input, args.check_input_offset, "pal", log)
+
+    def buttons(frame):
+        held = 0
+        for f, mask in events:
+            if f > frame:
+                break
+            held = mask
+        return held
+    return buttons
 
 
 def main(argv=None):
@@ -108,7 +131,11 @@ def main(argv=None):
                     help="run a test build for N frames in Unicorn first, with pictures")
     ap.add_argument("--check-every", type=int, default=0, metavar="N",
                     help="a picture every N frames during --check (default: only the last)")
-    ap.add_argument("--check-input", help="buttons for --check: input script or .fm2 movie")
+    ap.add_argument("--compare", type=int, default=0, metavar="N",
+                    help="run a test build next to the 6502 for N NMIs and compare RAM "
+                         "after each (finds mistakes in the ST's PPU, mapper and controller code)")
+    ap.add_argument("--check-input", help="buttons for --check and --compare: input script "
+                                          "or .fm2 movie")
     ap.add_argument("--check-input-offset", type=int, default=0, metavar="N")
     ap.add_argument("--shots-dir", default="shots")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -123,6 +150,16 @@ def main(argv=None):
     trace = load_traces(args.traces, log)
     try:
         translated = translate(rom, trace, log)
+        if args.compare:
+            from .compare import compare_run
+            ok, n, lines, h = compare_run(rom, translated, args.compare,
+                                          buttons_from(args, log), log, top=args.top)
+            for line in lines:
+                print(line)
+            os.makedirs(args.shots_dir, exist_ok=True)
+            path = os.path.join(args.shots_dir, "compare_last.png")
+            h.save_png(path)
+            log.info(f"The ST screen at that point: {path}")
         if args.check and not check_run(rom, translated, args, log):
             log.info("Building the disk anyway")
         prog = build_program(rom, log=log, top=args.top, translated=translated)
@@ -150,7 +187,14 @@ def main(argv=None):
     ppath = os.path.join(args.out_dir, name)
     with open(ppath, "wb") as f:
         f.write(data)
-    log.info(f"Wrote {dpath} (AUTO\\{name}, {len(data) // 1024} KB) and {ppath}")
+    spath = os.path.splitext(ppath)[0] + ".sym"
+    with open(spath, "w") as f:
+        for k, v in sorted(prog.syms.items(), key=lambda kv: kv[1]):
+            if "." in k or k in ("bss_len", "bss_longs", "TOP", "PAR_LONGS", "SPOTS_BYTES"):
+                continue
+            f.write(f"{v:08x} T {k}\n")
+    log.info(f"Wrote {dpath} (AUTO\\{name}, {len(data) // 1024} KB), {ppath} and "
+             f"{spath} (symbols for Hatari's debugger: symbols {os.path.basename(spath)} TEXT)")
     if not args.quiet:
         print(f"took {log.elapsed():.1f} s")
 

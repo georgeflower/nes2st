@@ -200,8 +200,9 @@ What the program does on the ST:
   OAM DMA, the controller and the mapper are 68000 routines behind the
   translator's hooks.
 - Once a frame (when the game waits for the NMI) the frame that ended is
-  drawn into the hidden one of two screens, and the VBL interrupt shows it.
-  Then the NMI handler runs. 50 frames a second at most, like a PAL NES.
+  drawn into the hidden one of two screens, which the shifter shows from
+  the next VBL (the VBL interrupt sets its colours). Then the NMI handler
+  runs. 50 frames a second at most, like a PAL NES.
 - Low resolution, the 256 NES pixels in the middle, NES lines 24 to 223
   (`--top` moves that window; the ST shows 200 of the 240 lines).
 - Colours: background palette p, colour c is ST colour p*4+c, so the bit
@@ -216,10 +217,42 @@ What the program does on the ST:
 Keys: arrows, X or Control = A, Z, Space or Alternate = B, Tab = Select,
 Return = Start, Esc = quit. A joystick in port 1 works too (fire = A).
 
-If the game reaches something it cannot do, the screen border turns a
-colour and stays (Esc still quits): red = an opcode the fallback
-interpreter cannot run, magenta = BRK, yellow = the NMI handler waits for a
-frame.
+If the game reaches something it cannot do, the screen turns a colour and
+stays (Esc still quits): red = an opcode the fallback interpreter cannot
+run (usually data run as code), magenta = BRK, yellow = the NMI handler
+waits for a frame. The top line then shows three numbers: the 6502 address,
+where the fallback interpreter was last entered, and the bank at $8000.
+
+To find out why, run the same buttons through `--compare`:
+
+```
+python -m tools.st zelda.nes z1.json --compare 3000 --check-input play.fm2
+```
+
+That runs a test build of the ST program next to the tracer's 6502 and
+compares NES RAM after every NMI, like the test bench but with the ST's own
+PPU, mapper and controller code. It prints the first difference (with the
+6502 instruction that wrote the byte), or where the program stopped, and how
+deep the 68000 stack is (it must not keep growing).
+
+Drawing only does what changed since the last frame: a background copy of
+the picture is kept, nametable and attribute writes mark the rows they
+touch, and only those rows are drawn again. A change of scroll, pattern
+table or mirroring draws everything again. Sprites are taken off by
+copying the background back where they were, and drawn again.
+
+### Speed in Hatari
+
+```
+python -m tools.st.hatari builds/ZELDA.PRG --tos emutos-512k-0.9.12/etos512k.img --start 600 --end 900
+```
+
+Starts the program in Hatari (no window, as fast as it goes) from a GEMDOS
+hard disk folder, and between VBL 600 and 900 uses Hatari's profiler: how
+many NES frames ran, and the cycles per routine (the builder writes a .sym
+file next to the program for this; translated 6502 code is added up per
+bank). `--shot pic.png` saves the screen at the end. The same .sym file
+loads in Hatari's debugger with `symbols ZELDA.sym TEXT`.
 
 The pictures are checked in `tests/test_st.py`: a test ROM with fine and
 coarse scroll, a sprite 0 split and flipped sprites is drawn by the 68000

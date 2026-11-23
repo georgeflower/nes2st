@@ -237,13 +237,34 @@ Generic drawing, per frame, in software:
 - Sprites masked into the screen with `movep.l`, 4 planes at a time.
 - Double-buffered screens, swapped (with the palette) in the VBL.
 
-Measured on the PC only so far (Unicorn has no cycle count). Expected to be
-slow: roughly 1 M cycles a frame for the background alone. Next:
+First build (ZN2A001): Zelda's title screen and the overworld drew right on
+the author's Hatari, but very slowly, and walking into the first cave
+stopped with the red screen. Profiled in Hatari (`tools/st/hatari.py`):
+drawing every line again cost about 2 M cycles a frame (12 VBLs).
 
-1. Zelda's title screen on Hatari, then in play.
-2. Draw only what changed (nametable writes, scroll, palette, OAM), and
-   cache converted tiles.
-3. Sprites behind the background, the 8-sprites-a-line limit, sound.
+Second build: only what changed is drawn.
+
+- A background copy of the picture (`bgbuf`). Nametable and attribute writes
+  mark the nametable rows they change (a write of the same value marks
+  nothing); a pattern table write, or a change of scroll, split, pattern
+  table base or mirroring, redraws everything.
+- Each frame the lines that changed are copied to the hidden screen, the
+  sprites of two frames ago are taken off by copying the background back
+  over them, and the sprites are drawn again (planes from the tile bytes
+  for sprite palette 0, table look-ups for the others).
+- The new screen address is written as soon as the picture is done; the
+  shifter takes it at the next VBL, and the VBL handler sets the colours.
+  That allows 50 frames a second instead of 25.
+- On the moving test ROM (tiles, attributes, two sprites and the scroll
+  change every few frames) this runs at 35 frames a second in Hatari.
+
+Still slow: a scroll (Zelda's screen-to-screen scrolling) draws everything
+every frame. Next:
+
+1. The cave: `--compare` against the 6502 with a recording that walks in.
+2. Zelda in Hatari: where the time goes now (game code against drawing).
+3. Scrolling: move what is on the screen and draw only the new column/row.
+4. Sprites behind the background, the 8-sprites-a-line limit, sound.
 
 ## 5. Hooks: where the ST-native work lives
 
