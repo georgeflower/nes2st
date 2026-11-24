@@ -72,7 +72,7 @@ def translate(rom, trace, log, omit=()):
 
 
 def build_program(rom, trace=None, log=None, top=24, test=False, translated=None, autoplay=None,
-                  split_delay=2):
+                  split_delay=2, max_skip=1):
     """Returns a Program. `translated` = (analysis, translator, source) to
     reuse a translation."""
     from tools.progress import Log
@@ -89,7 +89,8 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
         if need not in entries:
             raise BuildError(f"the {need} handler was not found")
     st = StSource(cart.mapper, nes.mapper, cart.chr_ram, len(cart.prg) // 0x4000, tr.fixed,
-                  entries, top=top, test=test, autoplay=autoplay, split_delay=split_delay)
+                  entries, top=top, test=test, autoplay=autoplay, split_delay=split_delay,
+                  max_skip=max_skip)
     src = st.source() + "\n" + game_src
     prg = bytes(cart.prg)
     chr_rom = b"" if cart.chr_ram else bytes(cart.chr[:0x2000])

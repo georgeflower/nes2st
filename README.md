@@ -244,8 +244,11 @@ deep the 68000 stack is (it must not keep growing).
 Drawing only does what changed since the last frame: a background copy of
 the picture is kept, nametable and attribute writes mark the rows they
 touch, and only those rows are drawn again. A change of scroll, pattern
-table or mirroring draws everything again. Sprites are taken off by
-copying the background back where they were, and drawn again.
+table or mirroring draws everything again. A sprite whose four OAM bytes
+were also drawn on the same screen two frames ago stays as it is, unless
+something changes in the same 8-line band (another sprite going or
+coming, the background); the others are taken off by copying the
+background back where they were, and drawn again.
 
 Options worth knowing:
 
@@ -253,6 +256,10 @@ Options worth knowing:
   split shows. The runtime cannot time the game's code after the sprite 0
   hit, so this is set per game. Zelda: 18 (its status bar during vertical
   scrolling); the default is 2.
+- `--max-skip N`: when the ST falls behind (two VBLs or more for a frame),
+  the next frame runs without being drawn, up to N in a row (default 1, 0
+  turns it off). The game keeps closer to its real speed; the picture
+  changes less often.
 - `--autoplay play.txt` (or an .fm2): the program plays those buttons by
   itself, frame by frame, then the keys take over. Good for profiling in
   Hatari and for showing a bug on a real ST.

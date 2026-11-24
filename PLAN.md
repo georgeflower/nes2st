@@ -293,8 +293,27 @@ Zelda in Hatari (EmuTOS, the program playing a recording by itself):
 - Sprites: 12 generated inner loops (on a byte / shifted / across two
   bytes, palette 0 or not, flipped or not), one rectangle per sprite to
   put the background back. Zelda moves its sprites between OAM slots every
-  frame, so skipping unchanged sprites by slot does not work; by content
-  might.
+  frame, so skipping unchanged sprites by slot does not work. By content
+  it does: each screen keeps a list of the sprites drawn on it (OAM bytes,
+  lines, rectangle); this frame's sprites are matched to it through a
+  64-way hash, and a matched sprite stays unless its 8-line bands are
+  marked (sprites going or coming there, background lines copied). The
+  title screen went from 16.7 to 24 frames a second; in play, with
+  octoroks and a flashing Link, it saves little.
+- Frame skipping (`--max-skip`, default 1): when a frame took two VBLs or
+  more, the next one runs without a picture. The game's own code and I/O
+  take about half a frame, the picture more than the other half, so this
+  is what brings the game nearer its speed: title 33, play 31, vertical
+  scrolling 29 NES frames a second (it was 24, 22 and 26).
+
+Next:
+
+1. The game's own code: 6502 code in cartridge RAM and bank 7 is about
+   80,000 cycles a frame; look at what the translator emits for the
+   hottest routines.
+2. Vertical scrolling draws every line each frame: move the lines that
+   are still on screen instead.
+3. Sprites behind the background, the 8-sprites-a-line limit, sound.
 2. Zelda in Hatari: where the time goes now (game code against drawing).
 3. Scrolling: move what is on the screen and draw only the new column/row.
 4. Sprites behind the background, the 8-sprites-a-line limit, sound.

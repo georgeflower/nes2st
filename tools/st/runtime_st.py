@@ -28,7 +28,7 @@ from tools.tracer.screen import NES_PALETTE
 
 SCREEN_BYTES = 32000
 STACK_SIZE = 8192
-SPOTS_BYTES = 2 + 64 * 6              # count + a rectangle per sprite
+SPRITE_LIST = 4 + 64 * 28             # count + an entry per sprite
 
 KEYS = {  # NES button bit: ST scan codes
     0x01: [0x2D, 0x1D],          # A: X, Control
@@ -59,8 +59,11 @@ def bss_layout():
            ("ntram", 0x800, 4), ("oam", 256, 4), ("nes_pal", 32, 4), ("linebuf", 34 * 4, 4),
            ("tiles", 34 * 6, 4), ("keys", 128, 4), ("pend_pal", 32, 4), ("old_pal", 32, 4),
            ("spr_sel", 48, 4), ("nt_map", 8, 4), ("cur_par", 20, 4), ("last_par", 20, 4),
-           ("rowdirty", 64, 4), ("linecopy", 400, 4), ("spots", 2 * SPOTS_BYTES, 4),
-           ("spot_list", 4, 4), ("spot_ptr", 4, 4), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
+           ("rowdirty", 64, 4), ("linecopy", 400, 4), ("sp_lists", 3 * SPRITE_LIST, 4),
+           ("plist0", 4, 4), ("plist1", 4, 4), ("clist", 4, 4), ("sp_pvar", 4, 4),
+           ("sp_plist", 4, 4), ("sp_ent", 4, 4), ("cursig", 52, 4), ("sig0", 52, 4),
+           ("sig1", 52, 4), ("sp_marked", 4, 4), ("sp_hash", 256, 4), ("chr_gen", 2, 2), ("sp_global", 1, 1),
+           ("sp_chg", 1, 1), ("skipped", 1, 1), ("frame_t0", 4, 4), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
            ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1),
            ("fatal_txt", 16, 2), ("last_interp", 2, 2), ("ap_ptr", 4, 4), ("fs_done", 1, 1)]
     out += [(n, 4, 4) for n in longs] + [(n, 2, 2) for n in words] + [(n, 1, 1) for n in bytes_]
@@ -145,7 +148,7 @@ pmask:                  ; attribute palette -> plane 2 and 3 masks
 
 class StSource:
     def __init__(self, mapper, mapper_obj, chr_ram, prg_banks, fixed, entries, top=24,
-                 test=False, autoplay=None, split_delay=2):
+                 test=False, autoplay=None, split_delay=2, max_skip=1):
         self.mapper = mapper          # iNES mapper number
         self.m = mapper_obj           # the tracer's mapper object, at power-on
         self.chr_ram = chr_ram
@@ -156,6 +159,7 @@ class StSource:
         self.test = test
         self.autoplay = autoplay      # [(frame, buttons)] played instead of the keys
         self.split_delay = split_delay  # lines from sprite 0's top to where the split shows
+        self.max_skip = max_skip      # frames in a row the picture may be skipped when behind
 
     # ------------------------------------------------------------------------
     def entry(self, name, how):
@@ -310,6 +314,9 @@ start:
     move.w  #${mir[3]:X},nt_map+6
     bsr.w   frame_start
     st      pal_dirty
+    move.l  #sp_lists,plist0
+    move.l  #sp_lists+{SPRITE_LIST},plist1
+    move.l  #sp_lists+{2 * SPRITE_LIST},clist
 {"    move.l  #autoplay,ap_ptr" if self.autoplay else ""}
 {os_vectors}
     moveq   #0,d0
@@ -1101,7 +1108,21 @@ test_frame:
 ; handler if it is on. All registers kept.
 frame_pass:
     movem.l d0-d7/a0-a6,-(sp)
+    move.l  tick,d0             ; behind (2 VBLs or more since the last frame)?
+    move.l  d0,d1
+    sub.l   frame_t0,d0
+    move.l  d1,frame_t0
+    cmpi.l  #2,d0
+    bcs.s   .draw
+    move.b  skipped,d0
+    cmpi.b  #MAX_SKIP,d0
+    bcc.s   .draw
+    addq.b  #1,skipped          ; then the game goes on without a picture this time
+    bra.s   .drawn
+.draw:
+    sf      skipped
     bsr.w   render_frame
+.drawn:
     bsr.w   wait_tick
     bsr.w   read_pad
     addq.l  #1,frames
@@ -1151,8 +1172,9 @@ frame_start:
 ; drawing the background
 ; ---------------------------------------------------------------------------
 TOP     equ {top}
+MAX_SKIP equ {self.max_skip}
 PAR_LONGS equ 5
-SPOTS_BYTES equ {SPOTS_BYTES}
+SPE     equ 28
 
 render_frame:
     tst.b   pal_dirty
@@ -1181,6 +1203,7 @@ render_frame:
     tst.b   chr_dirty
     beq.s   .chr
     st      bg_full
+    addq.w  #1,chr_gen
 .chr:
     tst.b   cur_par             ; background on?
     beq.s   .nobg
@@ -1216,26 +1239,14 @@ render_frame:
 .wf:
     tst.b   flip_state          ; the back screen may still be on show
     bne.s   .wf
+    bsr.w   sprite_plan
     bsr.w   restore_spots
     bsr.w   copy_lines
-    lea     spots,a0
-    tst.b   back_idx
-    beq.s   .s0
-    lea     SPOTS_BYTES(a0),a0
-.s0:
-    move.l  a0,spot_list
-    clr.w   (a0)+
-    move.l  a0,spot_ptr
-    btst    #4,top_mask
-    beq.s   .show
     bsr.w   draw_sprites
-.show:
-    move.l  spot_list,a0        ; how many spots were saved
-    move.l  spot_ptr,d0
-    sub.l   a0,d0
-    subq.l  #2,d0
-    divu    #6,d0
-    move.w  d0,(a0)
+    move.l  sp_pvar,a3          ; this frame's list is what the screen now holds
+    move.l  (a3),d0
+    move.l  clist,(a3)
+    move.l  d0,clist
     move.l  scr_back,d0
     move.l  scr_front,scr_back
     move.l  d0,scr_front
@@ -1316,21 +1327,21 @@ clear_bg:
     dbra    d1,.m
     rts
 
-; restore_spots: the background back where sprites were drawn on this screen
+; restore_spots: the background back where sprites were drawn on this
+; screen, for the sprites that are not staying as they are
 restore_spots:
-    lea     spots,a1
-    tst.b   back_idx
-    beq.s   .s0
-    lea     SPOTS_BYTES(a1),a1
-.s0:
+    move.l  sp_plist,a1
     lea     bgbuf,a0
     move.l  scr_back,a2
-    move.w  (a1)+,d1
+    move.w  (a1),d1
+    lea     4(a1),a1
     bra.w   .in
 .lp:
-    move.w  (a1)+,d0            ; group A
-    move.w  (a1)+,d2            ; rows - 1
-    move.w  (a1)+,d3            ; group B, or -1
+    tst.l   16(a1)              ; matched: stays
+    bne.s   .nx
+    move.w  8(a1),d0            ; group A
+    move.w  6(a1),d2            ; rows - 1
+    move.w  10(a1),d3           ; group B, or -1
     bmi.s   .one
 .two:
     move.l  0(a0,d0.w),0(a2,d0.w)
@@ -1340,14 +1351,263 @@ restore_spots:
     addi.w  #160,d0
     addi.w  #160,d3
     dbra    d2,.two
-    bra.s   .in
+    bra.s   .nx
 .one:
     move.l  0(a0,d0.w),0(a2,d0.w)
     move.l  4(a0,d0.w),4(a2,d0.w)
     addi.w  #160,d0
     dbra    d2,.one
+.nx:
+    lea     SPE(a1),a1
 .in:
     dbra    d1,.lp
+    rts
+
+; sprite_plan: which sprites can stay on this screen as they are. A list
+; entry (SPE bytes): +0 OAM bytes (y, tile, attributes, x), +4 first ST
+; line, +6 rows - 1, +8 group A, +10 group B (or -1), +12 OAM address,
+; +16 matching entry in the other list (0: none), +20 the 8-line bands it
+; covers (a bit each), +24 next entry in its hash bucket.
+; A sprite stays when the same four OAM bytes were drawn on this screen
+; last time, the colours, size and patterns are the same, and nothing
+; changes on any of its lines (sprites going or coming, background).
+sprite_plan:
+    lea     plist0,a3
+    tst.b   back_idx
+    beq.s   .b0
+    lea     plist1,a3
+.b0:
+    move.l  a3,sp_pvar
+    move.l  (a3),a4
+    move.l  a4,sp_plist
+    move.l  clist,a5
+    ; this frame's visible sprites, in drawing order (63 first)
+    lea     4(a5),a1
+    lea     oam+252,a0
+    moveq   #0,d6
+    moveq   #8,d5
+    btst    #4,top_mask
+    beq.w   .built
+    btst    #5,top_ctrl
+    beq.s   .h8
+    moveq   #16,d5
+.h8:
+    moveq   #63,d7
+.cl:
+    moveq   #0,d0
+    move.b  (a0),d0
+    addq.w  #1,d0
+    cmpi.w  #240,d0
+    bcc.s   .cn
+    move.w  #TOP,d1
+    sub.w   d0,d1
+    bpl.s   .r0
+    moveq   #0,d1
+.r0:
+    move.w  #TOP+200,d2
+    sub.w   d0,d2
+    cmp.w   d5,d2
+    ble.s   .r1
+    move.w  d5,d2
+.r1:
+    sub.w   d1,d2
+    ble.s   .cn
+    subq.w  #1,d2
+    add.w   d1,d0
+    subi.w  #TOP,d0
+    move.l  (a0),(a1)+
+    move.w  d0,(a1)+
+    move.w  d2,(a1)+
+    clr.l   (a1)+
+    move.l  a0,(a1)+
+    clr.l   (a1)+
+    move.w  d0,d3               ; the 8-line bands it covers, as bits
+    add.w   d2,d3
+    lsr.w   #3,d3
+    moveq   #2,d4
+    lsl.l   d3,d4
+    subq.l  #1,d4
+    move.w  d0,d3
+    lsr.w   #3,d3
+    moveq   #-1,d1
+    lsl.l   d3,d1
+    and.l   d1,d4
+    move.l  d4,(a1)+
+    clr.l   (a1)+
+    addq.w  #1,d6
+.cn:
+    subq.l  #4,a0
+    dbra    d7,.cl
+.built:
+    move.w  d6,(a5)
+    ; colours, size, patterns: the same as when this screen was drawn?
+    lea     cursig,a0
+    lea     spr_sel,a1
+    moveq   #11,d0
+.sg:
+    move.l  (a1)+,(a0)+
+    dbra    d0,.sg
+    moveq   #$38,d0
+    and.b   top_ctrl,d0
+    swap    d0
+    move.w  chr_gen,d0
+    move.l  d0,(a0)
+    lea     sig0,a2
+    tst.b   back_idx
+    beq.s   .g0
+    lea     sig1,a2
+.g0:
+    lea     cursig,a0
+    moveq   #12,d0
+    sf      sp_global
+.gc:
+    move.l  (a0)+,d1
+    cmp.l   (a2)+,d1
+    beq.s   .gs
+    st      sp_global
+.gs:
+    dbra    d0,.gc
+    tst.b   sp_global
+    beq.s   .gk
+    lea     cursig,a0
+    lea     -52(a2),a2
+    moveq   #12,d0
+.gcp:
+    move.l  (a0)+,(a2)+
+    dbra    d0,.gcp
+.gk:
+    ; bands that change anyway: background lines copied to this screen
+    lea     linecopy,a0
+    tst.b   back_idx
+    beq.s   .l0
+    lea     200(a0),a0
+.l0:
+    moveq   #0,d2
+    moveq   #0,d3               ; band bit
+    moveq   #24,d0
+.lc:
+    move.l  (a0)+,d1
+    or.l    (a0)+,d1
+    beq.s   .ln
+    bset    d3,d2
+.ln:
+    addq.w  #1,d3
+    dbra    d0,.lc
+    move.l  d2,sp_marked
+    ; the old list: nothing matched yet
+    move.w  (a4),d1
+    lea     4(a4),a0
+    bra.s   .pc
+.pz:
+    clr.l   16(a0)
+    lea     SPE(a0),a0
+.pc:
+    dbra    d1,.pz
+    ; match by OAM bytes, through a 64-way hash of the old list
+    tst.b   sp_global
+    bne.w   .nomatch
+    lea     sp_hash,a1
+    moveq   #15,d0
+.hc:
+    clr.l   (a1)+
+    clr.l   (a1)+
+    clr.l   (a1)+
+    clr.l   (a1)+
+    dbra    d0,.hc
+    lea     sp_hash,a1
+    move.w  (a4),d7
+    lea     4(a4),a0
+    bra.s   .hi
+.hl:
+    bsr.s   .hash
+    move.l  0(a1,d1.w),24(a0)   ; chain
+    move.l  a0,0(a1,d1.w)
+    lea     SPE(a0),a0
+.hi:
+    dbra    d7,.hl
+    move.w  (a5),d7
+    lea     4(a5),a0
+    bra.s   .mi
+.ml:
+    bsr.s   .hash
+    move.l  0(a1,d1.w),d2
+.mk:
+    beq.s   .mdone
+    move.l  d2,a2
+    tst.l   16(a2)
+    bne.s   .mn
+    move.l  (a2),d0
+    cmp.l   (a0),d0
+    bne.s   .mn
+    move.l  a2,16(a0)
+    move.l  a0,16(a2)
+    move.l  8(a2),8(a0)         ; its rectangle on this screen
+    bra.s   .mdone
+.mn:
+    move.l  24(a2),d2
+    bra.s   .mk
+.mdone:
+    lea     SPE(a0),a0
+.mi:
+    dbra    d7,.ml
+    bra.s   .nomatch
+.hash:                          ; a0 = entry -> d1.w = bucket offset
+    move.l  (a0),d0
+    move.l  d0,d1
+    swap    d1
+    add.w   d0,d1
+    move.w  d1,d0
+    lsr.w   #8,d0
+    add.b   d0,d1
+    andi.w  #63,d1
+    lsl.w   #2,d1
+    rts
+.nomatch:
+    ; mark the bands of sprites going (old list) and coming (new list)
+    move.l  a4,a0
+    bsr.s   .markun
+    move.l  a5,a0
+    bsr.s   .markun
+    ; a matched sprite in a marked band is drawn again; repeat until settled
+.again:
+    sf      sp_chg
+    move.w  (a5),d7
+    lea     4(a5),a0
+    move.l  sp_marked,d3
+    bra.s   .ti
+.tl:
+    move.l  16(a0),d0
+    beq.s   .tn
+    move.l  20(a0),d1
+    and.l   d3,d1
+    beq.s   .tn
+    move.l  d0,a2
+    clr.l   16(a2)
+    clr.l   16(a0)
+    or.l    20(a0),d3
+    st      sp_chg
+.tn:
+    lea     SPE(a0),a0
+.ti:
+    dbra    d7,.tl
+    move.l  d3,sp_marked
+    tst.b   sp_chg
+    bne.s   .again
+    rts
+.markun:                        ; a0 = list: mark the bands of entries not matched
+    move.l  sp_marked,d3
+    move.w  (a0),d7
+    lea     4(a0),a0
+    bra.s   .ui
+.ul:
+    tst.l   16(a0)
+    bne.s   .un
+    or.l    20(a0),d3
+.un:
+    lea     SPE(a0),a0
+.ui:
+    dbra    d7,.ul
+    move.l  d3,sp_marked
     rts
 
 ; copy_lines: lines of the background that changed since this screen was shown
@@ -1822,12 +2082,18 @@ nearest:
 ; shifted, or shifted across two bytes; flipped or not), and leaves one
 ; rectangle in the spot list so the background can be put back.
 draw_sprites:
-    move.l  #oam+252,sp_oam     ; sprite 63 first: lower numbers end up in front
-    move.w  #63,sp_n
+    move.l  clist,a0            ; this frame's list, sprite 63 first
+    move.w  (a0),sp_n
+    lea     4-SPE(a0),a0
+    move.l  a0,sp_ent
     lea     rep_tab,a1
     lea     sp_par,a6
+    bra.w   .next
 .spr:
-    move.l  sp_oam,a0
+    move.l  sp_ent,a5
+    tst.l   16(a5)              ; stays on the screen as it is
+    bne.w   .next
+    move.l  12(a5),a0
     moveq   #0,d0
     move.b  (a0),d0
     addq.w  #1,d0               ; top line
@@ -1949,17 +2215,15 @@ draw_sprites:
 .m0:
 .grp:
     move.l  sp_line,d4
-    move.l  spot_ptr,a5         ; the rectangle: group A, rows, group B
+    move.l  sp_ent,a5           ; the rectangle: group A, group B
     move.w  20(a6),d2
     add.w   d4,d2
-    move.w  d2,(a5)+
-    move.w  d7,(a5)+
+    move.w  d2,8(a5)
     move.w  22(a6),d2
     bmi.s   .nb
     add.w   d4,d2
 .nb:
-    move.w  d2,(a5)+
-    move.l  a5,spot_ptr
+    move.w  d2,10(a5)
     move.l  scr_back,a2
     adda.l  d4,a2
     lea     0(a2,d6.w),a3
@@ -1971,7 +2235,7 @@ draw_sprites:
 .vtab:
 """ + "\n".join(table) + "\n" + "\n".join(variants) + """
 .next:
-    subq.l  #4,sp_oam
+    addi.l  #SPE,sp_ent
     subq.w  #1,sp_n
     bpl.w   .spr
     rts

@@ -141,6 +141,9 @@ def main(argv=None):
     ap.add_argument("--split-delay", type=int, default=2, metavar="LINES",
                     help="lines from sprite 0's top line to where the scroll split shows "
                          "(the game's delay after the hit; Zelda: 18)")
+    ap.add_argument("--max-skip", type=int, default=1, metavar="N",
+                    help="when the ST falls behind, skip drawing up to N frames in a row so "
+                         "the game keeps its speed (0: never skip; default 1)")
     ap.add_argument("--shots-dir", default="shots")
     ap.add_argument("--autoplay", help="build the program to play this input script or .fm2 by "
                                        "itself (for profiling and showing bugs); the keys "
@@ -174,7 +177,7 @@ def main(argv=None):
             from tools.tracer.__main__ import load_input
             autoplay, _ = load_input(args.autoplay, 0, "pal", log)
         prog = build_program(rom, log=log, top=args.top, translated=translated, autoplay=autoplay,
-                             split_delay=args.split_delay)
+                             split_delay=args.split_delay, max_skip=args.max_skip)
     except BuildError as e:
         sys.exit(f"build failed: {e}")
     i = prog.info
