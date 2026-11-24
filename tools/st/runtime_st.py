@@ -643,21 +643,13 @@ io_write:
     bcc.w   .apu
     andi.w  #7,d6
     move.b  d7,ppu_openbus
-    tst.b   d6
-    beq.s   .w0
-    cmpi.b  #1,d6
-    beq.s   .w1
-    cmpi.b  #3,d6
-    beq.s   .w3
-    cmpi.b  #4,d6
-    beq.s   .w4
-    cmpi.b  #5,d6
-    beq.s   .w5
-    cmpi.b  #6,d6
-    beq.w   .w6
-    cmpi.b  #7,d6
-    beq.w   .w7
-    bra.w   .out
+    add.w   d6,d6
+    lea     .wtab,a1
+    move.w  0(a1,d6.w),d6
+    jmp     0(a1,d6.w)
+.wtab:
+    dc.w    .w0-.wtab,.w1-.wtab,.out-.wtab,.w3-.wtab
+    dc.w    .w4-.wtab,.w5-.wtab,.w6-.wtab,.w7-.wtab
 .w0:
     move.b  d7,ppu_ctrl
     moveq   #3,d5

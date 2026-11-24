@@ -59,6 +59,8 @@ class Translator:
         self.stored = 0
         self.warnings = []
         self.stubs = {}      # label -> 6502 address, for targets with no code
+        self.a0_lea = None   # the lea a0 holds from the instruction before, if any
+        self.n_local = 0
         self.order = sorted((l for l in an.instrs if l not in self.omit), key=self._sort_key)
         self.mem_regions = {parse_loc(k): set(v)
                             for k, v in an.trace.get("mem_regions", {}).items()}
@@ -219,6 +221,24 @@ class Translator:
             return [f"lea prg+${self.prg_off(base):X},a0"], "0(a0,%.w)"
         return None
 
+    def _setup(self, lines):
+        """Emit the lea for an indexed access, unless a0 already holds it
+        (the instruction before did the same, and nothing jumps in between)."""
+        if len(lines) == 1 and lines[0] == self.a0_lea:
+            return
+        for s in lines:
+            self.o(s)
+
+    def _track_a0(self, lines):
+        for line in lines:
+            t = line.strip()
+            if t.startswith(";"):
+                continue
+            if t.startswith("lea ") and t.endswith(",a0") and ",d" not in t:
+                self.a0_lea = t
+            elif t.endswith(",a0") or "jsr" in t or "jmp" in t or "bsr" in t:
+                self.a0_lea = None
+
     def _ptr_to_d7(self, ins):
         """d7.w = effective address of an (zp),Y or (zp,X) operand."""
         zp = ins.operand
@@ -269,8 +289,7 @@ class Translator:
             r = "d1" if m == ABSX else "d2"
             ib = self._indexed_base(v, False)
             if ib:
-                for s in ib[0]:
-                    self.o(s)
+                self._setup(ib[0])
                 return ib[1].replace("%", r)
             self.o(f"move.w {r},d7")
             self.o(f"addi.w #{h16(v)},d7")
@@ -285,6 +304,25 @@ class Translator:
             if reg == "wram":
                 self.o("subi.w #$6000,d7")
                 return "0(a4,d7.w)"
+            if reg == "rom":           # cartridge ROM: no call for the usual case
+                self.n_local += 1
+                n = self.n_local
+                self.o(f"tst.w d7")
+                self.o(f"bpl.s .p{n}s")
+                self.o(f"cmpi.w #$C000,d7")
+                self.o(f"bcc.s .p{n}f")
+                self.o(f"andi.w #$3FFF,d7")
+                self.o(f"move.b 0(a3,d7.w),d7")
+                self.o(f"bra.s .p{n}d")
+                self.lines.append(f".p{n}f:")
+                self.o(f"andi.w #$3FFF,d7")
+                self.o(f"lea prg+${self.prg_off(0xC000):X},a0")
+                self.o(f"move.b 0(a0,d7.w),d7")
+                self.o(f"bra.s .p{n}d")
+                self.lines.append(f".p{n}s:")
+                self.o("jsr mem_read")
+                self.lines.append(f".p{n}d:")
+                return "d7"
             self.o("jsr mem_read")
             return "d7"
         raise TranslateError(f"{fmt_loc(ins.loc)}: no source operand for {ins.text()}")
@@ -313,8 +351,7 @@ class Translator:
             r = "d1" if m == ABSX else "d2"
             ib = self._indexed_base(v, True)
             if ib:
-                for s in ib[0]:
-                    self.o(s)
+                self._setup(ib[0])
                 return ib[1].replace("%", r)
             self.o(f"move.w {r},d7")
             self.o(f"addi.w #{h16(v)},d7")
@@ -564,8 +601,7 @@ class Translator:
         elif m == ABSX:
             ib = self._indexed_base(v, True)
             if ib:
-                for s in ib[0]:
-                    self.o(s)
+                self._setup(ib[0])
                 direct = ib[1].replace("%", "d1")
             else:
                 self.o("move.w d1,d7")
@@ -730,6 +766,9 @@ class Translator:
                        f"{'' if ins.traced else '  (never ran)'}")
             mn = ins.mn
             ccr_in = prev_ccr if (prev_loc is not None and self.single_pred(l, prev_loc)) else {}
+            if not (prev_loc is not None and self.single_pred(l, prev_loc)):
+                self.a0_lea = None
+            start = len(out)
             ccr = {}
             falls = True
             if mn in BRANCHES:
@@ -776,6 +815,7 @@ class Translator:
                 if fl != nxt:
                     self.o(f"jmp {self.lbl(fl)}")
                     ccr = {}
+            self._track_a0(out[start:])
             prev_ccr, prev_loc = ccr, l
             n_ok += 1
         prog.done(len(order))

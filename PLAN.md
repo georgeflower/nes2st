@@ -306,11 +306,25 @@ Zelda in Hatari (EmuTOS, the program playing a recording by itself):
   is what brings the game nearer its speed: title 33, play 31, vertical
   scrolling 29 NES frames a second (it was 24, 22 and 26).
 
+Translator tuning (general, for all games):
+
+- Profiled by 6502 instruction kind: calls and returns 15 %, branches
+  15 %, indexed loads/stores about 20 %, PHP/PLP 4 %. The code for each
+  instruction is already short (a call is four 68000 instructions), so
+  there is no single big win: straight translation of a 6502 working a
+  full frame costs about 5 to 6 ST cycles per 6502 cycle.
+- Done: a 256-entry cache in front of the dispatch table search (it was
+  3 % of the time and is gone from the profile); `(zp),Y` reads from ROM
+  without a call; a `lea` for an indexed access is not repeated when the
+  instruction before used the same table; PPU register writes through a
+  jump table instead of a chain of compares.
+- Zelda in play: 30.9 -> 32.7 NES frames a second. The game's code is now
+  about 95,000 cycles a frame, I/O about 25,000, drawing the rest.
+
 Next:
 
-1. The game's own code: 6502 code in cartridge RAM and bank 7 is about
-   80,000 cycles a frame; look at what the translator emits for the
-   hottest routines.
+1. Small left-overs: register saves in io_read/io_write (about 2 % of
+   the time), PHP/PLP done inline (about 2 %).
 2. Vertical scrolling draws every line each frame: move the lines that
    are still on screen instead.
 3. Sprites behind the background, the 8-sprites-a-line limit, sound.

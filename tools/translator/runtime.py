@@ -26,6 +26,7 @@ VAR_PC = 2       # word: 6502 PC while the fallback interpreter runs
 VAR_TMP = 4      # word: scratch for the runtime
 VAR_TMP2 = 6     # word: scratch for the runtime
 VAR_ICOUNT = 8   # long: instructions the interpreter has run
+VAR_KEY = 12     # long: dispatch cache key
 VARS_SIZE = 16
 
 HOOKS = [
@@ -118,16 +119,106 @@ find:
 
 ; dispatch: jump to the translated code for 6502 address d7.w (called with
 ; jsr or jmp). With no translation, the interpreter runs it.
+; The last look-ups are kept in a 256-entry cache (key: bank and address).
 dispatch:
     move.w  d7,{VAR_TMP}(a6)
+    swap    d7
+    clr.w   d7
+    move.b  {VAR_BANK}(a6),d7
+    swap    d7                  ; key: bank, address
+    move.l  d7,{VAR_KEY}(a6)
+    lsr.w   #5,d7
+    add.w   {VAR_TMP}(a6),d7
+    add.b   {VAR_BANK}(a6),d7
+    andi.w  #$FF,d7
+    lsl.w   #3,d7
+    lea     dcache,a1
+    adda.w  d7,a1
+    move.l  {VAR_KEY}(a6),d7
+    cmp.l   (a1),d7
+    bne.s   .slow
+    movea.l 4(a1),a0
+    jmp     (a0)
+.slow:
+    move.l  a1,-(sp)            ; the cache entry to fill
+    move.w  {VAR_TMP}(a6),d7
     lea     disp_table,a1
     bsr.w   find
+    movea.l (sp)+,a1
     beq.s   .miss
+    move.l  d7,4(a1)
+    move.l  {VAR_KEY}(a6),(a1)
     movea.l d7,a0
     jmp     (a0)
 .miss:
     move.w  {VAR_TMP}(a6),d7
     jmp     interp
+
+dcache:
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
+    dc.l    $FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0,$FFFFFFFF,0
 
 ; mem_read: d7.w = 6502 address -> d7.b (a0 used)
 mem_read:
