@@ -260,7 +260,8 @@ only up or down, its lines are moved in the copy and only the lines that
 come into view are drawn. When it moves sideways by whole 16-pixel steps
 (one bit-plane word), its lines are moved by whole words and only the new
 tile columns are drawn. Any other change of scroll, pattern table or
-mirroring draws that part again. A sprite whose four OAM bytes
+mirroring draws that part again, except for the lines that already show
+the same nametable place (every line keeps a key of what it shows). A sprite whose four OAM bytes
 were also drawn on the same screen two frames ago stays as it is, unless
 something changes in the same 8-line band (another sprite going or
 coming, the background); the others are taken off by copying the
@@ -280,7 +281,7 @@ Options worth knowing:
   scroll is rounded down to 16 pixels, so the picture moves in steps of
   one bit-plane word and almost nothing has to be drawn (above). The
   exact scroll comes back as soon as it stops. Zelda: 16 (its screen
-  scroll went from 6-7 to 22-34 frames a second); default 1: exact.
+  scroll went from 6-7 to about 30 frames a second); default 1: exact.
   8 is allowed too but gains little.
 - `--autoplay play.txt` (or an .fm2): the program plays those buttons by
   itself, frame by frame, then the keys take over. Good for profiling in

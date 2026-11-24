@@ -371,9 +371,23 @@ Zelda port does it: in 16-pixel steps):
   off and on at the start and end, each drawing all 200 lines). Exact
   (step 1) still matches the tracer pixel for pixel through the scroll.
 
-Next, drawing: those full redraws (about 430,000 cycles each, line_fx0)
-could draw a tile row 8 lines at a time; copy_lines is now the biggest
-single cost while scrolling (every line changes).
+Line keys (round four, part two): every line of bgbuf has a key saying
+what it shows: v & $73FF in the low word, and in the high word the pages
+of its nametable and of the next one (only when some of that one is on
+show), fine x and the pattern table (-1: unknown; after a pattern table
+write or a blank background all are -1). When a part has to be drawn
+again, a line whose key is unchanged is left alone (only tiles written
+this frame are drawn). The vertical move carries the keys along with the
+lines; the sideways move sets them. Zelda switches the split off for a
+few frames at the start of a screen scroll and changes the mirroring:
+those frames used to draw all 200 lines twice, now nothing. One full
+redraw is left at the end (the room changes nametable page). Walking
+left into the next screen: 29.5-32.5 frames a second in Hatari.
+
+Next, drawing: copy_lines is now the biggest single cost while scrolling
+(every line of the play area changes, about 650 cycles a line). Moving
+the lines on the screen itself would save it, but the back screen is two
+frames old and has sprites on it.
 
 1. Done, small left-overs: io_read/io_write save only the registers each
    path uses (PPU writes: two instead of four; $2007 first in the

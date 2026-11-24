@@ -70,7 +70,7 @@ def bss_layout():
            ("old_par", 20, 4), ("rg_delta", 2, 2), ("rg_s0", 2, 2), ("rg_s1", 2, 2),
            ("rg_keep", 2, 2), ("rg_ncol", 2, 2), ("rg_col0", 2, 2), ("hs_v", 2, 2),
            ("hs_y", 2, 2), ("hx_a", 2, 2), ("hx_b", 2, 2), ("apu_en", 1, 1), ("tri_lin", 1, 1), ("tri_rel", 1, 1), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
-           ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1), ("rg_cmask", 4, 4),
+           ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1), ("rg_built", 1, 1), ("keys_ok", 1, 1), ("rg_cmask", 4, 4), ("rg_lmask", 4, 4), ("rg_khi", 4, 4), ("lkey", 800, 4),
            ("fatal_txt", 16, 2), ("last_interp", 2, 2), ("ap_ptr", 4, 4), ("fs_done", 1, 1)]
     out += [(n, 4, 4) for n in longs] + [(n, 2, 2) for n in words] + [(n, 1, 1) for n in bytes_]
     out += [(n, size, min(size, 4)) for n, size in sprite_bss()]
@@ -1274,6 +1274,11 @@ PAR_LONGS equ 5
 SPE     equ 28
 
 render_frame:
+    tst.b   keys_ok
+    bne.s   .keys
+    st      keys_ok
+    bsr.w   forget_keys
+.keys:
     tst.b   pal_dirty
     beq.s   .pal
     sf      pal_dirty
@@ -1322,6 +1327,7 @@ render_frame:
     tst.b   chr_dirty
     beq.s   .chr
     addq.w  #1,chr_gen
+    bsr.w   forget_keys         ; no line is what it was
 .chr:
     tst.b   cur_par             ; background on?
     beq.w   .nobg
@@ -1500,8 +1506,17 @@ region:
     tst.w   d2
     bmi.s   .back
     lea     0(a0,d0.l),a1       ; from further down
+    move.w  d5,d4               ; and the lines' keys with them
+    subi.w  #TOP,d4
+    lsl.w   #2,d4
+    lea     lkey,a5
+    adda.w  d4,a5
+    move.w  d1,d4
+    lsl.w   #2,d4
+    lea     0(a5,d4.w),a6
 .fw:
     bsr.w   move_line
+    move.l  (a6)+,(a5)+
     lea     160(a0),a0
     lea     160(a1),a1
     dbra    d7,.fw
@@ -1517,8 +1532,18 @@ region:
     adda.l  d3,a0               ; last line of the part
     movea.l a0,a1
     suba.l  d0,a1               ; from further up
+    move.w  d6,d4               ; and the lines' keys with them
+    subi.w  #TOP,d4
+    lsl.w   #2,d4
+    lea     lkey,a5
+    adda.w  d4,a5
+    move.w  d1,d4
+    lsl.w   #2,d4
+    movea.l a5,a6
+    suba.w  d4,a6
 .bw:
     bsr.w   move_line
+    move.l  -(a6),-(a5)
     lea     -160(a0),a0
     lea     -160(a1),a1
     dbra    d7,.bw
@@ -1705,6 +1730,7 @@ region_h:
     cmp.w   rg_key,d0
     beq.s   .same
     move.w  d0,rg_key
+    bsr.w   row_khi
     movem.l a2,-(sp)
     move.w  rg_col0,d6
     move.w  rg_ncol,d7
@@ -1712,6 +1738,14 @@ region_h:
     bsr.w   build_some
     movem.l (sp)+,a2
 .same:
+    move.w  hs_y,d0             ; the line's key
+    subi.w  #TOP,d0
+    lsl.w   #2,d0
+    lea     lkey,a0
+    move.l  rg_khi,d1
+    move.w  hs_v,d1
+    andi.w  #$73FF,d1
+    move.l  d1,0(a0,d0.w)
     move.w  hs_v,d5
     rol.w   #4,d5
     andi.w  #7,d5               ; fine y
@@ -1808,8 +1842,54 @@ vpos:
     moveq   #-1,d0
     rts
 
+; forget_keys: no line of bgbuf is known to show anything
+forget_keys:
+    lea     lkey,a0
+    move.w  #199,d1
+    moveq   #-1,d0
+.f:
+    move.l  d0,(a0)+
+    dbra    d1,.f
+    rts
+
+; row_khi: d4 = v -> rg_khi, the high word of the keys of its tile row's
+; lines: the pages its nametable and the next one are in (when any of the
+; next one is on show), fine x, pattern table. A line's key is that with v & $73FF in the low word; lkey holds
+; the key of what every line of bgbuf shows (-1: not known).
+row_khi:
+    move.w  d4,d0
+    rol.w   #6,d0
+    andi.w  #3,d0
+    add.w   d0,d0
+    lea     nt_map,a0
+    move.w  0(a0,d0.w),d1
+    eori.w  #2,d0
+    move.w  0(a0,d0.w),d2
+    lsr.w   #8,d1
+    lsr.w   #2,d1               ; page 0-3
+    lsr.w   #8,d2               ; page * 4
+    moveq   #31,d0              ; the next one only if it is on show
+    and.w   d4,d0
+    or.b    rg_fx,d0
+    beq.s   .one
+    or.w    d2,d1
+.one:
+    moveq   #0,d0
+    move.b  rg_fx,d0
+    lsl.w   #4,d0
+    or.w    d0,d1
+    moveq   #$10,d0
+    and.b   rg_ctrl,d0
+    lsl.w   #3,d0
+    or.w    d0,d1
+    swap    d1
+    clr.w   d1
+    move.l  d1,rg_khi
+    rts
+
 ; clear_bg: the NES part of the background picture to colour 0
 clear_bg:
+    bsr.s   forget_keys
     lea     bgbuf+16,a0
     move.w  #199,d1
     moveq   #0,d0
@@ -2204,17 +2284,15 @@ bg_region:
     andi.w  #$0FFF,d0
     cmp.w   rg_key,d0
     beq.w   .known
-    move.w  d0,rg_key           ; a new tile row: redraw it?
-    st      rg_draw
-    moveq   #-1,d1
-    move.l  d1,rg_cmask         ; all of it
-    tst.b   bg_full
-    bne.w   .tiles
+    move.w  d0,rg_key           ; a new tile row
+    sf      rg_built
+    bsr.w   row_khi
+    moveq   #0,d1               ; its tiles written this frame, on show
     move.w  d4,d0
     lsr.w   #5,d0
     andi.w  #31,d0
     cmpi.w  #30,d0
-    bcc.s   .clean
+    bcc.s   .mask
     lsl.w   #2,d0               ; row * 4
     move.w  d4,d2
     lsr.w   #8,d2
@@ -2237,20 +2315,23 @@ bg_region:
     tst.b   rg_fx
     beq.s   .fx0
     btst    d3,d0               ; fine x: 33 tiles, the last one too
-    bne.w   .tiles
+    bne.s   .all
 .fx0:
     neg.w   d3
     addi.w  #32,d3
     lsl.l   d3,d0               ; (by 32: nothing)
     or.l    d0,d1
-    beq.s   .clean
+    beq.s   .mask
     tst.b   rg_fx
-    bne.w   .tiles
-    move.l  d1,rg_cmask         ; only these tiles
-    bra.w   .tiles
-.clean:
-    sf      rg_draw
-    move.w  d4,d0               ; skip the rest of this tile row
+    beq.s   .mask
+.all:
+    moveq   #-1,d1              ; with fine x: all of it
+.mask:
+    move.l  d1,rg_cmask
+    bne.s   .known
+    tst.b   bg_full
+    bne.s   .known
+    move.w  d4,d0               ; nothing to do: skip the rest of the row
     rol.w   #4,d0
     andi.w  #7,d0
     moveq   #8,d2
@@ -2264,15 +2345,35 @@ bg_region:
     bsr.w   inc_y
     move.w  d4,rg_v
     bra.w   .line
-.tiles:
-    bsr.w   build_tiles
-    bra.s   .go
-.known:
-    tst.b   rg_draw
-    beq.w   .next
-.go:
+.known:                         ; does the line already show this?
     move.w  rg_y,d1
     subi.w  #TOP,d1
+    move.w  d1,d2
+    lsl.w   #2,d2
+    lea     lkey,a0
+    adda.w  d2,a0
+    move.l  rg_khi,d3
+    move.w  rg_v,d0
+    andi.w  #$73FF,d0
+    move.w  d0,d3
+    cmp.l   (a0),d3
+    beq.s   .part
+    move.l  d3,(a0)             ; no: all of it
+    moveq   #-1,d3
+    bra.s   .draw
+.part:
+    move.l  rg_cmask,d3         ; yes: only the tiles written
+    beq.w   .next
+.draw:
+    move.l  d3,rg_lmask
+    tst.b   rg_built
+    bne.s   .bt
+    st      rg_built
+    move.w  d1,-(sp)
+    move.w  rg_v,d4
+    bsr.w   build_tiles
+    move.w  (sp)+,d1
+.bt:
     lea     linecopy,a0
     st      0(a0,d1.w)
     lea     200(a0),a0
@@ -2280,21 +2381,18 @@ bg_region:
     mulu    #160,d1
     lea     bgbuf+16,a2
     adda.l  d1,a2
-    move.l  a2,rg_dest
-.same:
     move.w  rg_v,d5
     rol.w   #4,d5
     andi.w  #7,d5               ; fine y
-    move.l  rg_dest,a2
     tst.b   rg_fx
     bne.s   .fx
-    move.l  rg_cmask,d3
+    move.l  rg_lmask,d3
     addq.l  #1,d3
     bne.s   .cols
     bsr.w   line_fx0
     bra.s   .next
 .cols:                          ; some tiles only
-    move.l  rg_cmask,d3
+    move.l  rg_lmask,d3
     moveq   #0,d6
 .cl:
     lsr.l   #1,d3
