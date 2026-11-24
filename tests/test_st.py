@@ -35,7 +35,7 @@ SPRITES = [(40, 5, 0x00, 60), (80, 5, 0x41, 100), (20, 6, 0x82, 56), (150, 6, 0x
            (60, 6, 0xE1, 129), (100, 5, 0x22, 0)]
 
 
-def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False):
+def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False, sideways=False):
     a = Asm(0xC000)
     L, op = a.label, a.op
     L("reset")
@@ -79,11 +79,11 @@ def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False):
         L("s0s"); op("BIT", "abs", 0x2002); op("BVC", "rel", "s0s")
         op("LDA", "imm", split_x); op("STA", "abs", 0x2005)
         op("LDA", "imm", 0); op("STA", "abs", 0x2005)
-        op("LDA", "imm", 0); op("STA", "zp", 0x11)
-        L("wnmi"); op("LDA", "zp", 0x11); op("BEQ", "rel", "wnmi")
+        op("LDA", "imm", 0); op("STA", "zp", 0x16)
+        L("wnmi"); op("LDA", "zp", 0x16); op("BEQ", "rel", "wnmi")
         op("JMP", "abs", "main")
     L("nmi")
-    op("INC", "zp", 0x11)
+    op("INC", "zp", 0x11); op("INC", "zp", 0x16)
     if moving:
         # a tile a frame, an attribute byte every 4th, two sprites move,
         # the scroll changes every 8th frame
@@ -109,14 +109,25 @@ def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False):
         L("noattr")
         op("INC", "abs", 0x0207); op("INC", "abs", 0x0207); op("INC", "abs", 0x0207)
         op("INC", "abs", 0x0208); op("INC", "abs", 0x0208)
-        op("LDA", "zp", 0x11); op("LSR", "acc"); op("LSR", "acc"); op("LSR", "acc")
-        op("STA", "zp", 0x14); op("ASL", "acc"); op("ASL", "acc"); op("CLC")
-        op("ADC", "zp", 0x14); op("STA", "zp", 0x15)
+        if sideways:    # 16 pixels every 4th frame, only sideways
+            op("LDA", "zp", 0x11); op("LSR", "acc"); op("LSR", "acc")
+            for _ in range(4):
+                op("ASL", "acc")
+            if sideways == "back":
+                op("EOR", "imm", 0xF0)
+            op("STA", "zp", 0x15)
+        else:
+            op("LDA", "zp", 0x11); op("LSR", "acc"); op("LSR", "acc"); op("LSR", "acc")
+            op("STA", "zp", 0x14); op("ASL", "acc"); op("ASL", "acc"); op("CLC")
+            op("ADC", "zp", 0x14); op("STA", "zp", 0x15)
         op("LDA", "imm", 2); op("STA", "abs", 0x4014)
         op("LDA", "abs", 0x2002)
         op("LDA", "zp", 0x15); op("STA", "abs", 0x2005)
-        op("LDA", "zp", 0x11); op("LSR", "acc"); op("AND", "imm", 0x1F)   # vertical too
-        op("CLC"); op("ADC", "imm", scroll_y); op("STA", "abs", 0x2005)
+        if sideways:
+            op("LDA", "imm", scroll_y); op("STA", "abs", 0x2005)
+        else:
+            op("LDA", "zp", 0x11); op("LSR", "acc"); op("AND", "imm", 0x1F)   # vertical too
+            op("CLC"); op("ADC", "imm", scroll_y); op("STA", "abs", 0x2005)
         op("LDA", "imm", 0xA0 if tall else 0x80); op("STA", "abs", 0x2000)
         op("RTI")
     op("LDA", "imm", 2); op("STA", "abs", 0x4014)
@@ -187,8 +198,8 @@ class StTest(unittest.TestCase):
     def test_picture_split_from_top(self):
         self.check_picture(5, 9, top=0, split_x=40)
 
-    def check_moving(self, split_x=None, frames=40, tall=False):
-        rom = picture_rom(0, 5, split_x, moving=True, tall=tall)
+    def check_moving(self, split_x=None, frames=40, tall=False, sideways=False):
+        rom = picture_rom(0, 5, split_x, moving=True, tall=tall, sideways=sideways)
         top = 24
         prog = build_program(rom, trace_of(rom, 10), top=top, test=True)
         h = StHarness(prog)
@@ -214,6 +225,8 @@ class StTest(unittest.TestCase):
                         h.save_png(path)
                         self.fail(f"frame {k} (count {c}): x={x} y={y} ${got[y * 320 + x]:03X} "
                                   f"not ${want:03X} (picture in {path})")
+        if sideways:    # the lines were really moved by words, not redrawn
+            self.assertNotEqual(h.peek("rg_keep", 2), b"\0\0")
 
     def test_moving_picture(self):
         """Changing tiles, attributes, sprites and scroll: only what changed
@@ -225,6 +238,26 @@ class StTest(unittest.TestCase):
 
     def test_moving_picture_split(self):
         self.check_moving(split_x=30)
+
+    def test_moving_sideways(self):
+        """16-pixel steps sideways: lines moved by whole words, new columns
+        drawn, a tile written somewhere every frame."""
+        self.check_moving(frames=80, sideways=True)
+
+    def test_moving_sideways_back(self):
+        self.check_moving(frames=80, sideways="back")
+
+    def test_moving_sideways_split(self):
+        self.check_moving(split_x=30, frames=80, sideways=True)
+
+    def test_still_picture_with_hscroll_step(self):
+        """Rounding the sideways scroll only while it moves: a still
+        picture with fine x must stay exact."""
+        rom = picture_rom(3, 5, 37)
+        prog = build_program(rom, trace_of(rom, 10), top=24, test=True, hstep=16)
+        h = StHarness(prog)
+        h.run_frames(6)
+        self.assertEqual(h.rgb(), expected_picture(rom, 6, 24))
 
     def test_ram_matches_6502(self):
         """The ST's own PPU, mapper and controller code against the 6502."""
@@ -343,7 +376,7 @@ def sound_rom(seed=1, frames=48):
     op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
     L("idle"); op("JMP", "abs", "idle")
     L("nmi")
-    op("INC", "zp", 0x11)
+    op("INC", "zp", 0x11); op("INC", "zp", 0x16)
     op("LDY", "imm", 0); op("LDA", "indy", 0x20); op("TAX"); op("INY")
     L("lp"); op("CPX", "imm", 0); op("BEQ", "rel", "done")
     op("LDA", "indy", 0x20); op("STA", "zp", 0x10); op("INY")

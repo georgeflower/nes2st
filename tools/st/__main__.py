@@ -67,7 +67,7 @@ def check_run(rom, translated, args, log):
     from tools.tracer.__main__ import load_input
     log.info(f"Check: running a test build for {args.check} frames in Unicorn")
     prog = build_program(rom, log=log, top=args.top, test=True, translated=translated,
-                         split_delay=args.split_delay)
+                         split_delay=args.split_delay, hstep=args.hscroll_step)
     h = StHarness(prog)
     events = []
     if args.check_input:
@@ -144,6 +144,10 @@ def main(argv=None):
     ap.add_argument("--max-skip", type=int, default=1, metavar="N",
                     help="when the ST falls behind, skip drawing up to N frames in a row so "
                          "the game keeps its speed (0: never skip; default 1)")
+    ap.add_argument("--hscroll-step", type=int, default=1, choices=(1, 8, 16), metavar="PIXELS",
+                    help="while the picture moves sideways, round its scroll to 8 or 16 pixels: "
+                         "16 moves whole bit-plane words, far faster, in steps (Zelda: 16; "
+                         "default 1: exact)")
     ap.add_argument("--shots-dir", default="shots")
     ap.add_argument("--autoplay", help="build the program to play this input script or .fm2 by "
                                        "itself (for profiling and showing bugs); the keys "
@@ -177,7 +181,8 @@ def main(argv=None):
             from tools.tracer.__main__ import load_input
             autoplay, _ = load_input(args.autoplay, 0, "pal", log)
         prog = build_program(rom, log=log, top=args.top, translated=translated, autoplay=autoplay,
-                             split_delay=args.split_delay, max_skip=args.max_skip)
+                             split_delay=args.split_delay, max_skip=args.max_skip,
+                             hstep=args.hscroll_step)
     except BuildError as e:
         sys.exit(f"build failed: {e}")
     i = prog.info

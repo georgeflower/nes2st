@@ -252,11 +252,15 @@ PPU, mapper and controller code. It prints the first difference (with the
 deep the 68000 stack is (it must not keep growing).
 
 Drawing only does what changed since the last frame: a background copy of
-the picture is kept, nametable and attribute writes mark the rows they
-touch, and only those rows are drawn again. When the part above or below
-the scroll split moves only up or down, its lines are moved in the copy
-and only the lines that come into view are drawn; any other change of
-scroll, pattern table or mirroring draws that part again. A sprite whose four OAM bytes
+the picture is kept, nametable and attribute writes mark the tiles they
+touch (a bit per column in each row), and only those of them that are on
+show are drawn again; a write off the screen costs nothing until it
+scrolls into view. When the part above or below the scroll split moves
+only up or down, its lines are moved in the copy and only the lines that
+come into view are drawn. When it moves sideways by whole 16-pixel steps
+(one bit-plane word), its lines are moved by whole words and only the new
+tile columns are drawn. Any other change of scroll, pattern table or
+mirroring draws that part again. A sprite whose four OAM bytes
 were also drawn on the same screen two frames ago stays as it is, unless
 something changes in the same 8-line band (another sprite going or
 coming, the background); the others are taken off by copying the
@@ -272,6 +276,12 @@ Options worth knowing:
   the next frame runs without being drawn, up to N in a row (default 1, 0
   turns it off). The game keeps closer to its real speed; the picture
   changes less often.
+- `--hscroll-step 16`: while a part of the picture moves sideways, its
+  scroll is rounded down to 16 pixels, so the picture moves in steps of
+  one bit-plane word and almost nothing has to be drawn (above). The
+  exact scroll comes back as soon as it stops. Zelda: 16 (its screen
+  scroll went from 6-7 to 22-34 frames a second); default 1: exact.
+  8 is allowed too but gains little.
 - `--autoplay play.txt` (or an .fm2): the program plays those buttons by
   itself, frame by frame, then the keys take over. Good for profiling in
   Hatari and for showing a bug on a real ST.
@@ -301,7 +311,7 @@ Run from the repo folder, with paths as usual:
 python -m tools.tracer run .\zelda.nes --frames 3000 --input .\play.txt --out z1.json
 python -m tools.analyzer .\zelda.nes z1.json --out-dir out
 python -m tools.bench .\zelda.nes z1.json --nmis 600 --input .\play.txt
-python -m tools.st .\zelda.nes all.json --split-delay 18
+python -m tools.st .\zelda.nes all.json --split-delay 18 --hscroll-step 16
 ```
 
 Button scripts made with `echo ... > play.txt` in Windows PowerShell are

@@ -346,14 +346,41 @@ Drawing, round three:
 - Not done: the 8-sprites-a-line limit. Showing all 64 looks better than
   the NES's flicker, and the tracer's pictures do the same.
 
+Drawing, round four (horizontal scrolling, the way the hand-written
+Zelda port does it: in 16-pixel steps):
+
+- `--hscroll-step 16`: while a part's sideways scroll changes from one
+  frame to the next, it is rounded down to 16 pixels (fine x 0, coarse x
+  even). A move is then a whole number of bit-plane words: each line of
+  the part is moved in bgbuf with movem (one word, the usual step: 3 x 40
+  bytes) and only the 2 new tile columns are drawn (`line_cols`, with
+  `build_some` building only those tiles). When the scroll stops the exact
+  value is used again. Sprites keep their exact place.
+- Dirty rows became dirty tiles: a long per nametable row, a bit per
+  column (attributes: 4 columns of 4 rows). A row is drawn again only if
+  a dirty tile is on show, and with no fine x only those tiles. Zelda
+  writes the next room's columns just off the screen every frame, which
+  used to redraw the whole play area each frame.
+- Two old bugs found by new tests: `par_both` was only cleared when the
+  part below the split moved, so without a split the vertical line moving
+  never ran; and the vertical path lost rg_y across bg_region (it read d5
+  after the call). The moving split test never moved (its main loop
+  cleared the frame counter); fixed, and three sideways tests added.
+- Zelda in Hatari, walking left into the next screen: 6-7 frames a second
+  before, 22-34 now (the slow windows are the frames where the split goes
+  off and on at the start and end, each drawing all 200 lines). Exact
+  (step 1) still matches the tracer pixel for pixel through the scroll.
+
+Next, drawing: those full redraws (about 430,000 cycles each, line_fx0)
+could draw a tile row 8 lines at a time; copy_lines is now the biggest
+single cost while scrolling (every line changes).
+
 1. Done, small left-overs: io_read/io_write save only the registers each
    path uses (PPU writes: two instead of four; $2007 first in the
    compare chain), PHP and PLP inline (PLP sets only the flags still
    needed). Measured: title 34.3 -> 34.7 frames a second, play unchanged
    at 31.4 (the frames still fall on the same VBLs).
-2. Horizontal screen scrolling: fine x changes every frame, so the whole
-   part is drawn with the shifting line routine; moving lines sideways
-   does not work on bit planes, so look at drawing it faster.
+2. Horizontal screen scrolling: done (round four above).
 2. Vertical scrolling draws every line each frame: move the lines that
    are still on screen instead.
 3. Sprites behind the background, the 8-sprites-a-line limit, sound.

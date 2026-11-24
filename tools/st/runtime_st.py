@@ -59,7 +59,7 @@ def bss_layout():
            ("ntram", 0x800, 4), ("oam", 256, 4), ("nes_pal", 32, 4), ("linebuf", 34 * 4, 4),
            ("tiles", 34 * 6, 4), ("keys", 128, 4), ("pend_pal", 32, 4), ("old_pal", 32, 4),
            ("spr_sel", 48, 4), ("nt_map", 8, 4), ("cur_par", 20, 4), ("last_par", 20, 4),
-           ("rowdirty", 64, 4), ("linecopy", 400, 4), ("sp_lists", 3 * SPRITE_LIST, 4),
+           ("rowdirty", 256, 4), ("linecopy", 400, 4), ("sp_lists", 3 * SPRITE_LIST, 4),
            ("plist0", 4, 4), ("plist1", 4, 4), ("clist", 4, 4), ("sp_pvar", 4, 4),
            ("sp_plist", 4, 4), ("sp_ent", 4, 4), ("cursig", 52, 4), ("sig0", 52, 4),
            ("sig1", 52, 4), ("sp_marked", 4, 4), ("sp_hash", 256, 4), ("chr_gen", 2, 2), ("sp_global", 1, 1),
@@ -67,8 +67,10 @@ def bss_layout():
            ("apu_reg", 24, 2), ("apu_len", 4, 2), ("env_start", 4, 2), ("env_div", 4, 2),
            ("env_decay", 4, 2), ("apu_per", 4, 2), ("sw_div", 2, 2), ("sw_rel", 2, 2),
            ("ym_shadow", 12, 2), ("full_a", 1, 1), ("full_b", 1, 1), ("par_both", 1, 1),
-           ("old_par", 20, 4), ("rg_delta", 2, 2), ("rg_s0", 2, 2), ("rg_s1", 2, 2), ("apu_en", 1, 1), ("tri_lin", 1, 1), ("tri_rel", 1, 1), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
-           ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1),
+           ("old_par", 20, 4), ("rg_delta", 2, 2), ("rg_s0", 2, 2), ("rg_s1", 2, 2),
+           ("rg_keep", 2, 2), ("rg_ncol", 2, 2), ("rg_col0", 2, 2), ("hs_v", 2, 2),
+           ("hs_y", 2, 2), ("hx_a", 2, 2), ("hx_b", 2, 2), ("apu_en", 1, 1), ("tri_lin", 1, 1), ("tri_rel", 1, 1), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
+           ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1), ("rg_cmask", 4, 4),
            ("fatal_txt", 16, 2), ("last_interp", 2, 2), ("ap_ptr", 4, 4), ("fs_done", 1, 1)]
     out += [(n, 4, 4) for n in longs] + [(n, 2, 2) for n in words] + [(n, 1, 1) for n in bytes_]
     out += [(n, size, min(size, 4)) for n, size in sprite_bss()]
@@ -152,7 +154,7 @@ pmask:                  ; attribute palette -> plane 2 and 3 masks
 
 class StSource:
     def __init__(self, mapper, mapper_obj, chr_ram, prg_banks, fixed, entries, top=24,
-                 test=False, autoplay=None, split_delay=2, max_skip=1):
+                 test=False, autoplay=None, split_delay=2, max_skip=1, hstep=1):
         self.mapper = mapper          # iNES mapper number
         self.m = mapper_obj           # the tracer's mapper object, at power-on
         self.chr_ram = chr_ram
@@ -164,6 +166,7 @@ class StSource:
         self.autoplay = autoplay      # [(frame, buttons)] played instead of the keys
         self.split_delay = split_delay  # lines from sprite 0's top to where the split shows
         self.max_skip = max_skip      # frames in a row the picture may be skipped when behind
+        self.hstep = hstep            # sideways scroll rounded to this while moving (1: exact)
 
     # ------------------------------------------------------------------------
     def entry(self, name, how):
@@ -509,7 +512,7 @@ hook_s0_clear:
     # ------------------------------------------------------------------------
     def ppu(self):
         pad_hook = "    bsr.w   test_pad\n" if self.test else ""
-        chr_write = "" if self.chr_ram else "    bra.s   .w7i      ; CHR ROM" 
+        chr_write = "" if self.chr_ram else "    bra.w   .w7i      ; CHR ROM" 
         return f"""
 ; ---------------------------------------------------------------------------
 ; PPU registers, controller, OAM DMA
@@ -765,22 +768,22 @@ io_write:                       ; saves d5-d6; paths that use a0/a1 save them to
     move.b  d7,d5               ; palette
     andi.b  #$3F,d5
     cmp.b   (a0),d5
-    beq.s   .w7i
+    beq.w   .w7i
     move.b  d5,(a0)
     st      pal_dirty
-    bra.s   .w7i
+    bra.w   .w7i
 .w7n:
     cmp.b   (a0),d7
-    beq.s   .w7i                ; same as before: nothing to redraw
+    beq.w   .w7i                ; same as before: nothing to redraw
     cmpi.w  #$2000,d5
     bcc.s   .w7nt
 {chr_write}
     move.b  d7,(a0)             ; pattern table
     st      chr_dirty
-    bra.s   .w7i
+    bra.w   .w7i
 .w7nt:
-    move.b  d7,(a0)             ; nametable: mark its row (attributes: 4 rows)
-    move.l  a0,d6
+    move.b  d7,(a0)             ; nametable: mark its column in its row
+    move.l  a0,d6               ; (a long a row, bit n = column n)
     subi.l  #ntram,d6
     move.w  d6,d5
     andi.w  #$3FF,d5
@@ -788,20 +791,38 @@ io_write:                       ; saves d5-d6; paths that use a0/a1 save them to
     st      any_dirty
     cmpi.w  #$3C0,d5
     bcc.s   .w7at
-    lsr.w   #5,d6
-    st      0(a1,d6.w)
-    bra.s   .w7i
-.w7at:
+    lsr.w   #3,d6
+    andi.w  #$FFFC,d6           ; (page * 32 + row) * 4
+    adda.w  d6,a1
+    move.w  d5,d6
+    lsr.w   #3,d6
+    andi.w  #3,d6
+    neg.w   d6
+    bset    d5,3(a1,d6.w)       ; bit column & 7 of byte 3 - column / 8
+    bra.w   .w7i
+.w7at:                          ; attribute byte: 4 columns of 4 rows
     andi.w  #$400,d6
-    lsr.w   #5,d6               ; page * 32
+    lsr.w   #3,d6               ; page * 128
+    adda.w  d6,a1
     subi.w  #$3C0,d5
-    lsr.w   #3,d5
-    lsl.w   #2,d5               ; first of 4 rows
-    add.w   d5,d6
-    st      0(a1,d6.w)
-    st      1(a1,d6.w)
-    st      2(a1,d6.w)
-    st      3(a1,d6.w)
+    move.w  d5,d6
+    andi.w  #$38,d6
+    add.w   d6,d6               ; first of the 4 rows * 4
+    adda.w  d6,a1
+    andi.w  #7,d5
+    move.w  d5,d6
+    lsr.w   #1,d6
+    neg.w   d6
+    lea     3(a1,d6.w),a1
+    moveq   #$0F,d6
+    btst    #0,d5
+    beq.s   .w7lo
+    moveq   #-16,d6
+.w7lo:
+    or.b    d6,(a1)
+    or.b    d6,4(a1)
+    or.b    d6,8(a1)
+    or.b    d6,12(a1)
 .w7i:
     bsr.w   v_inc
     bra.w   .out
@@ -1196,6 +1217,53 @@ frame_start:
     # ------------------------------------------------------------------------
     def render(self):
         top = self.top
+        if self.hstep > 1:
+            hquant_call = """    lea     cur_par+4,a0
+    lea     hx_a,a1
+    bsr.s   hquant
+    tst.b   cur_par+1
+    beq.s   .hq
+    lea     cur_par+8,a0
+    lea     hx_b,a1
+    bsr.s   hquant
+.hq:"""
+            hquant = f"""
+; hquant: while a part moves sideways, its scroll is rounded down to
+; {self.hstep} pixels (a0 = its v word and fine x, a1 = its last x)
+hquant:
+    move.w  (a0),d0
+    move.w  d0,d1
+    andi.w  #$1F,d1
+    lsl.w   #3,d1
+    moveq   #0,d2
+    move.b  2(a0),d2
+    or.w    d2,d1
+    btst    #10,d0
+    beq.s   .n
+    addi.w  #256,d1
+.n:
+    move.w  (a1),d2
+    move.w  d1,(a1)
+    cmp.w   d2,d1
+    beq.s   .still              ; not moving: exact
+    andi.w  #${0x1FF & ~(self.hstep - 1):X},d1
+    andi.w  #$FBE0,d0
+    move.w  d1,d2
+    lsr.w   #3,d2
+    andi.w  #$1F,d2
+    or.w    d2,d0
+    btst    #8,d1
+    beq.s   .m
+    ori.w   #$400,d0
+.m:
+    move.w  d0,(a0)
+    andi.b  #7,d1
+    move.b  d1,2(a0)
+.still:
+    rts
+"""
+        else:
+            hquant_call = hquant = ""
         return f"""
 ; ---------------------------------------------------------------------------
 ; drawing the background
@@ -1216,6 +1284,7 @@ render_frame:
     ; line of that part is drawn again)
     sf      full_a
     sf      full_b
+    sf      par_both
     move.l  cur_par,d1          ; background on, split, split line
     cmp.l   last_par,d1
     bne.s   .both
@@ -1236,7 +1305,6 @@ render_frame:
     cmp.l   last_par+8,d1
     beq.s   .cpy
     st      full_b
-    sf      par_both
     bra.s   .cpy
 .both:
     st      full_a
@@ -1278,7 +1346,7 @@ render_frame:
     sf      bg_full
     sf      chr_dirty
     lea     rowdirty,a0
-    moveq   #15,d0
+    moveq   #63,d0
 .rd:
     clr.l   (a0)+
     dbra    d0,.rd
@@ -1353,8 +1421,9 @@ frame_params:
     and.b   ppu_ctrl,d0
     move.b  d0,11(a0)
 .done:
+{hquant_call}
     rts
-
+{hquant}
 ; region: one part of the picture (d0 = 4: above the split, 8: below;
 ; rg_y..rg_y1 its NES lines, bg_full set when it moved). When it moved
 ; only up or down, the lines still on show are moved in bgbuf and only the
@@ -1377,7 +1446,7 @@ region:
     move.w  d4,d1               ; same horizontal scroll
     eor.w   d3,d1
     andi.w  #$041F,d1
-    bne.w   bg_region
+    bne.w   region_h
     bsr.w   vpos
     move.w  d0,d2               ; new position
     bmi.w   bg_region
@@ -1459,6 +1528,7 @@ region:
 .new:                           ; draw NES lines d0..d6 of the part
     move.w  d0,d2
     move.w  rg_y,d5
+    move.w  d5,-(sp)
     move.w  rg_y1,-(sp)
     move.w  d2,d1
     sub.w   d5,d1               ; lines from the part's top
@@ -1475,7 +1545,7 @@ region:
     bsr.w   bg_region           ; bg_full is set: draws them
     move.w  (sp)+,rg_v          ; then the whole part for changed rows
     move.w  (sp)+,rg_y1
-    move.w  d5,rg_y
+    move.w  (sp)+,rg_y
     move.w  rg_s0,d0            ; every line on show changed
     move.w  rg_s1,d1
     sub.w   d0,d1
@@ -1491,6 +1561,216 @@ region:
     sf      bg_full
     st      any_dirty
     bra.w   bg_region
+
+; region_h: the part moved sideways (d4 = new v, d3 = old v). When it moved
+; a whole number of 16-pixel steps with no fine x, and not up or down, the
+; lines are moved by whole bit-plane words and only the new tile columns
+; are drawn.
+region_h:
+    move.w  d4,d1
+    eor.w   d3,d1
+    andi.w  #$7BE0,d1           ; not up or down
+    bne.w   bg_region
+    tst.b   rg_fx
+    bne.w   bg_region
+    move.w  d4,d5
+    bsr.w   .hx
+    move.w  d5,d1
+    move.w  d3,d5
+    bsr.w   .hx
+    sub.w   d5,d1               ; pixels moved to the right
+    cmpi.w  #256,d1
+    ble.s   .h1
+    subi.w  #512,d1
+.h1:
+    cmpi.w  #-256,d1
+    bge.s   .h2
+    addi.w  #512,d1
+.h2:
+    moveq   #15,d0
+    and.w   d1,d0
+    bne.w   bg_region           ; not whole words
+    asr.w   #4,d1               ; words (16 pixels)
+    beq.w   bg_region
+    move.w  d1,d0
+    bpl.s   .h3
+    neg.w   d0
+.h3:
+    cmpi.w  #16,d0
+    bcc.w   bg_region
+    move.w  d1,rg_delta
+    ; new tile columns and the bytes to move
+    moveq   #16,d6
+    sub.w   d0,d6
+    lsl.w   #3,d6               ; bytes kept on each line
+    move.w  d6,rg_keep
+    add.w   d0,d0               ; tile columns new
+    move.w  d0,rg_ncol
+    moveq   #32,d6
+    tst.w   d1
+    bpl.s   .h4
+    moveq   #0,d6
+    add.w   d0,d6
+.h4:
+    sub.w   d0,d6
+    tst.w   d1
+    bpl.s   .h5
+    moveq   #0,d6
+.h5:
+    move.w  d6,rg_col0          ; first new column
+    ; the visible lines of the part
+    move.w  rg_y,d5
+    cmpi.w  #TOP,d5
+    bcc.s   .s0
+    move.w  #TOP,d5
+.s0:
+    move.w  rg_y1,d6
+    cmpi.w  #TOP+200,d6
+    bls.s   .s1
+    move.w  #TOP+200,d6
+.s1:
+    cmp.w   d5,d6
+    bls.w   bg_region
+    movem.w d5-d6,rg_s0
+    move.w  rg_v,d4             ; v at the first visible line
+    move.w  d5,d1
+    sub.w   rg_y,d1
+    bra.s   .adv
+.al:
+    bsr.w   inc_y
+.adv:
+    dbra    d1,.al
+    move.w  d4,hs_v
+    move.w  #$FFFF,rg_key
+    move.w  d5,hs_y
+.line:
+    move.w  hs_y,d1
+    cmp.w   rg_s1,d1
+    bcc.w   .done
+    subi.w  #TOP,d1
+    lea     linecopy,a0
+    st      0(a0,d1.w)
+    lea     200(a0),a0
+    st      0(a0,d1.w)
+    mulu    #160,d1
+    lea     bgbuf+16,a2
+    adda.l  d1,a2
+    ; move the line's words
+    move.w  rg_delta,d0
+    cmpi.w  #1,d0
+    beq.s   .left1
+    cmpi.w  #-1,d0
+    beq.s   .right1
+    move.w  rg_keep,d7
+    lsr.w   #2,d7
+    subq.w  #1,d7               ; longs - 1
+    move.w  rg_delta,d0
+    bmi.s   .right
+    lsl.w   #3,d0
+    lea     0(a2,d0.w),a1
+    movea.l a2,a0
+.fw:
+    move.l  (a1)+,(a0)+
+    dbra    d7,.fw
+    bra.s   .moved
+.right:
+    neg.w   d0
+    lsl.w   #3,d0
+    lea     128(a2),a0
+    movea.l a0,a1
+    suba.w  d0,a1
+.bw:
+    move.l  -(a1),-(a0)
+    dbra    d7,.bw
+    bra.s   .moved
+.left1:                         ; one word, the usual step: 3 x 40 bytes
+    movem.l 8(a2),d0-d7/a3-a4
+    movem.l d0-d7/a3-a4,(a2)
+    movem.l 48(a2),d0-d7/a3-a4
+    movem.l d0-d7/a3-a4,40(a2)
+    movem.l 88(a2),d0-d7/a3-a4
+    movem.l d0-d7/a3-a4,80(a2)
+    bra.s   .moved
+.right1:
+    movem.l 80(a2),d0-d7/a3-a4
+    movem.l d0-d7/a3-a4,88(a2)
+    movem.l 40(a2),d0-d7/a3-a4
+    movem.l d0-d7/a3-a4,48(a2)
+    movem.l (a2),d0-d7/a3-a4
+    movem.l d0-d7/a3-a4,8(a2)
+.moved:
+    move.w  hs_v,d4
+    move.w  d4,d0
+    andi.w  #$0FFF,d0
+    cmp.w   rg_key,d0
+    beq.s   .same
+    move.w  d0,rg_key
+    movem.l a2,-(sp)
+    move.w  rg_col0,d6
+    move.w  rg_ncol,d7
+    subq.w  #1,d7
+    bsr.w   build_some
+    movem.l (sp)+,a2
+.same:
+    move.w  hs_v,d5
+    rol.w   #4,d5
+    andi.w  #7,d5               ; fine y
+    move.w  rg_col0,d6
+    move.w  rg_ncol,d7
+    subq.w  #1,d7
+    bsr.w   line_cols
+    move.w  hs_v,d4
+    bsr.w   inc_y
+    move.w  d4,hs_v
+    addq.w  #1,hs_y
+    bra.w   .line
+.done:
+    sf      bg_full
+    st      any_dirty
+    bra.w   bg_region           ; and rows that changed
+.hx:                            ; d5 = v -> d5 = x in the 512-pixel picture
+    move.w  d5,-(sp)
+    andi.w  #$1F,d5
+    lsl.w   #3,d5
+    btst    #2,(sp)             ; bit 10 of v
+    beq.s   .hx1
+    addi.w  #256,d5
+.hx1:
+    addq.l  #2,sp
+    rts
+
+; line_cols: tiles d6.. (d7 + 1 of them) of the line in tiles, no fine x.
+; a2 = the line in bgbuf, d5 = fine y
+line_cols:
+    lea     tiles,a3
+    move.w  d6,d0
+    mulu    #6,d0
+    adda.w  d0,a3
+.t:
+    move.l  (a3)+,a0
+    move.b  (a3)+,d2
+    move.b  (a3)+,d3
+    move.b  0(a0,d5.w),d0
+    move.b  8(a0,d5.w),d1
+    move.w  d6,d4
+    lsr.w   #1,d4
+    lsl.w   #3,d4
+    btst    #0,d6
+    beq.s   .e
+    addq.w  #1,d4
+.e:
+    lea     0(a2,d4.w),a4
+    move.b  d0,(a4)
+    move.b  d1,2(a4)
+    or.b    d1,d0
+    move.b  d0,d1
+    and.b   d2,d1
+    move.b  d1,4(a4)
+    and.b   d3,d0
+    move.b  d0,6(a4)
+    addq.w  #1,d6
+    dbra    d7,.t
+    rts
 
 ; move_line: 128 bytes from a1 to a0 (the NES part of a line)
 move_line:
@@ -1926,6 +2206,8 @@ bg_region:
     beq.w   .known
     move.w  d0,rg_key           ; a new tile row: redraw it?
     st      rg_draw
+    moveq   #-1,d1
+    move.l  d1,rg_cmask         ; all of it
     tst.b   bg_full
     bne.w   .tiles
     move.w  d4,d0
@@ -1933,23 +2215,39 @@ bg_region:
     andi.w  #31,d0
     cmpi.w  #30,d0
     bcc.s   .clean
+    lsl.w   #2,d0               ; row * 4
     move.w  d4,d2
     lsr.w   #8,d2
     lsr.w   #1,d2
     andi.w  #6,d2
     lea     nt_map,a0
     lea     rowdirty,a1
-    move.w  0(a0,d2.w),d3
-    lsr.w   #5,d3
+    move.w  0(a0,d2.w),d3       ; this nametable: columns coarse x..31
+    lsr.w   #3,d3
     add.w   d0,d3
-    tst.b   0(a1,d3.w)
+    move.l  0(a1,d3.w),d1
+    moveq   #31,d3
+    and.w   d4,d3
+    lsr.l   d3,d1               ; bit n: tile n on the line
+    eori.w  #2,d2               ; the next one: columns 0..coarse x - 1
+    move.w  0(a0,d2.w),d2
+    lsr.w   #3,d2
+    add.w   d0,d2
+    move.l  0(a1,d2.w),d0
+    tst.b   rg_fx
+    beq.s   .fx0
+    btst    d3,d0               ; fine x: 33 tiles, the last one too
     bne.w   .tiles
-    eori.w  #2,d2
-    move.w  0(a0,d2.w),d3
-    lsr.w   #5,d3
-    add.w   d0,d3
-    tst.b   0(a1,d3.w)
+.fx0:
+    neg.w   d3
+    addi.w  #32,d3
+    lsl.l   d3,d0               ; (by 32: nothing)
+    or.l    d0,d1
+    beq.s   .clean
+    tst.b   rg_fx
     bne.w   .tiles
+    move.l  d1,rg_cmask         ; only these tiles
+    bra.w   .tiles
 .clean:
     sf      rg_draw
     move.w  d4,d0               ; skip the rest of this tile row
@@ -1990,7 +2288,25 @@ bg_region:
     move.l  rg_dest,a2
     tst.b   rg_fx
     bne.s   .fx
+    move.l  rg_cmask,d3
+    addq.l  #1,d3
+    bne.s   .cols
     bsr.w   line_fx0
+    bra.s   .next
+.cols:                          ; some tiles only
+    move.l  rg_cmask,d3
+    moveq   #0,d6
+.cl:
+    lsr.l   #1,d3
+    bcc.s   .cn
+    movem.l d3/d6,-(sp)
+    moveq   #0,d7
+    bsr.w   line_cols
+    movem.l (sp)+,d3/d6
+.cn:
+    addq.w  #1,d6
+    tst.l   d3
+    bne.s   .cl
     bra.s   .next
 .fx:
     bsr.w   line_fx
@@ -2006,7 +2322,14 @@ bg_region:
 ; build_tiles: the 33 tiles of the row v (d4) points at, as
 ; (pattern address, plane 2 mask, plane 3 mask)
 build_tiles:
+    moveq   #0,d6
+    moveq   #32,d7
+; build_some: tiles d6.. (d7 + 1 of them) of the line v = d4
+build_some:
     lea     tiles,a3
+    move.w  d6,d0
+    mulu    #6,d0
+    adda.w  d0,a3
     lea     nt_map,a1
     lea     ntram,a4
     lea     chr,a2
@@ -2023,7 +2346,12 @@ build_tiles:
     lsr.w   #8,d2
     lsr.w   #2,d2
     andi.w  #3,d2               ; nametable
-    moveq   #32,d7
+    add.w   d6,d1
+    cmpi.w  #32,d1
+    bcs.s   .x
+    subi.w  #32,d1
+    eori.w  #1,d2
+.x:
     cmpi.w  #30,d0
     bcc.s   .blank
     move.w  d0,d3
