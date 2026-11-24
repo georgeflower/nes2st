@@ -217,8 +217,16 @@ What the program does on the ST:
   the 16 colours.
 - Scroll splits: the scroll at the start of the frame down to the sprite 0
   split, the scroll written after the split below it (Zelda's status bar).
-- Not done yet: sound, sprites behind the background, 8 sprites per line,
-  the left-column mask, CHR banking. Mappers 0, 1 (MMC1), 2 and 7.
+- Sound: the NES APU on the YM2149. Pulse 1, pulse 2 and the triangle play
+  on YM channels A, B and C, the noise on the YM's noise generator (mixed
+  into C). Envelopes, length counters, sweeps and the triangle's linear
+  counter run once a NES frame; pitches are converted for the 2 MHz YM.
+  Pulse duty cycles and the DMC (samples) are not played. When the game
+  runs slower than 50 frames a second, so does its music.
+  `tools/st/apu.py` is the same thing in Python; the tests check the
+  68000 code against it, YM register by register, every frame.
+- Not done yet: sprites behind the background, 8 sprites per line, the
+  left-column mask, CHR banking. Mappers 0, 1 (MMC1), 2 and 7.
 
 Keys: arrows, X or Control = A, Z, Space or Alternate = B, Tab = Select,
 Return = Start, Esc = quit. A joystick in port 1 works too (fire = A).

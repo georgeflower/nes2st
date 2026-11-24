@@ -359,6 +359,10 @@ class Assembler:
             mn = mn + "i"
         if mn in ("sub", "add", "cmp") and o[1].mode == "an":
             mn = mn + "a"
+        if mn in ("ori", "andi", "eori") and len(o) == 2 and o[1].mode == "absl" \
+                and o[1].expr.strip().lower() == "sr":
+            v = self.value(o[0].expr, pass_no)
+            return self.w(imm_ops[mn] | 0x7C) + self.w(v & 0xFFFF)
         if mn in imm_ops:
             need(2)
             size = size or 2

@@ -82,3 +82,5 @@ move.b d0,-(a7)
     movep.l d1,7(a1)
     movep.w d2,(a0)
     movep.l 2(a3),d4
+    ori.w #$0700,sr
+    andi.w #$F8FF,sr

@@ -63,7 +63,10 @@ def bss_layout():
            ("plist0", 4, 4), ("plist1", 4, 4), ("clist", 4, 4), ("sp_pvar", 4, 4),
            ("sp_plist", 4, 4), ("sp_ent", 4, 4), ("cursig", 52, 4), ("sig0", 52, 4),
            ("sig1", 52, 4), ("sp_marked", 4, 4), ("sp_hash", 256, 4), ("chr_gen", 2, 2), ("sp_global", 1, 1),
-           ("sp_chg", 1, 1), ("skipped", 1, 1), ("frame_t0", 4, 4), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
+           ("sp_chg", 1, 1), ("skipped", 1, 1), ("frame_t0", 4, 4),
+           ("apu_reg", 24, 2), ("apu_len", 4, 2), ("env_start", 4, 2), ("env_div", 4, 2),
+           ("env_decay", 4, 2), ("apu_per", 4, 2), ("sw_div", 2, 2), ("sw_rel", 2, 2),
+           ("ym_shadow", 12, 2), ("apu_en", 1, 1), ("tri_lin", 1, 1), ("tri_rel", 1, 1), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
            ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1),
            ("fatal_txt", 16, 2), ("last_interp", 2, 2), ("ap_ptr", 4, 4), ("fs_done", 1, 1)]
     out += [(n, 4, 4) for n in longs] + [(n, 2, 2) for n in words] + [(n, 1, 1) for n in bytes_]
@@ -171,6 +174,7 @@ class StSource:
     def source(self):
         return "\n".join([self.system(), self.hooks(), self.ppu(), self.mapper_code(),
                           self.frame(), self.render(), self.sprites(), self.interrupts(),
+                          self.sound(),
                           tables()])
 
     # ------------------------------------------------------------------------
@@ -261,6 +265,7 @@ test_exit:
     bra.s   test_exit"""
         else:
             exit_ = """exit:
+    bsr.w   ym_silence
     move.w  #$2700,sr
     move.l  old_vbl,$70.w
     move.l  old_acia,$118.w
@@ -313,6 +318,7 @@ start:
     move.w  #${mir[2]:X},nt_map+4
     move.w  #${mir[3]:X},nt_map+6
     bsr.w   frame_start
+    bsr.w   ym_silence
     st      pal_dirty
     move.l  #sp_lists,plist0
     move.l  #sp_lists+{SPRITE_LIST},plist1
@@ -782,12 +788,15 @@ io_write:
     cmpi.w  #$4014,d6
     beq.s   .dma
     cmpi.w  #$4016,d6
-    bne.w   .out
+    bne.w   .apuw
 {pad_hook}    moveq   #1,d5
     and.b   d7,d5
     move.b  d5,pad_strobe
     beq.w   .out
     move.b  pad_state,pad_shift
+    bra.w   .out
+.apuw:
+    bsr.w   apu_write
     bra.w   .out
 .dma:                           ; OAM DMA from page d7
     moveq   #0,d6
@@ -1116,6 +1125,7 @@ frame_pass:
     bsr.w   render_frame
 .drawn:
     bsr.w   wait_tick
+    bsr.w   apu_frame
     bsr.w   read_pad
     addq.l  #1,frames
     sf      fs_done
@@ -2239,6 +2249,13 @@ rowtab:                         ; pattern byte of each row: 8 / 8 flipped / 16 /
 """
 
     # ------------------------------------------------------------------------
+    def sound(self):
+        from . import apu
+        return (f"PULSE_K equ {apu.PULSE_K}\nTRI_K equ {apu.TRI_K}\nTRI_VOL equ {apu.TRI_VOL}\n"
+                + SOUND + "lentab:\n" + _dc("b", apu.LENGTHS) + "\nnoise_ym:\n"
+                + _dc("b", apu.NOISE_YM) + "\nvoltab:\n" + _dc("b", apu.VOL) + "\n    even\n")
+
+    # ------------------------------------------------------------------------
     def interrupts(self):
         return """
 ; ---------------------------------------------------------------------------
@@ -2319,6 +2336,403 @@ acia:
 ikbd_len:                       ; bytes after the headers $F6-$FF
     dc.b 7,5,2,2,2,2,6,2,1,1
     even
+"""
+
+
+SOUND = r"""
+; ---------------------------------------------------------------------------
+; sound: the NES APU on the YM2149 (see tools/st/apu.py, the model this
+; follows). Registers are kept as written; once a frame the frame counter
+; runs and the result goes to the YM.
+; ---------------------------------------------------------------------------
+
+; apu_write: d6.w = address ($4000-$4017), d7.b = value. Uses d5, d6, a0, a1.
+apu_write:
+    subi.w  #$4000,d6
+    cmpi.w  #$18,d6
+    bcc.w   .done
+    lea     apu_reg,a0
+    move.b  d7,0(a0,d6.w)
+    cmpi.b  #1,d6
+    beq.s   .sw0
+    cmpi.b  #5,d6
+    beq.s   .sw1
+    cmpi.b  #2,d6
+    beq.s   .lo0
+    cmpi.b  #6,d6
+    beq.s   .lo1
+    cmpi.b  #3,d6
+    beq.s   .hi0
+    cmpi.b  #7,d6
+    beq.s   .hi1
+    cmpi.b  #$0B,d6
+    beq.s   .trihi
+    cmpi.b  #$0F,d6
+    beq.w   .nhi
+    cmpi.b  #$15,d6
+    beq.w   .en
+.done:
+    rts
+.sw0:
+    st      sw_rel
+    rts
+.sw1:
+    st      sw_rel+1
+    rts
+.lo0:
+    move.b  d7,apu_per+1
+    rts
+.lo1:
+    move.b  d7,apu_per+3
+    rts
+.hi0:
+    moveq   #0,d5
+    bra.s   .hi
+.hi1:
+    moveq   #1,d5
+.hi:
+    lea     apu_per,a0
+    add.w   d5,d5
+    moveq   #7,d6
+    and.b   d7,d6
+    move.b  d6,0(a0,d5.w)
+    lsr.w   #1,d5
+    btst    d5,apu_en
+    beq.s   .nolen
+    bsr.s   .lenload
+.nolen:
+    lea     env_start,a0
+    st      0(a0,d5.w)
+    rts
+.lenload:                       ; d5 = channel, d7 = value
+    moveq   #0,d6
+    move.b  d7,d6
+    lsr.b   #3,d6
+    lea     lentab,a0
+    lea     apu_len,a1
+    move.b  0(a0,d6.w),0(a1,d5.w)
+    rts
+.trihi:
+    moveq   #2,d5
+    btst    #2,apu_en
+    beq.s   .t1
+    bsr.s   .lenload
+.t1:
+    st      tri_rel
+    rts
+.nhi:
+    moveq   #3,d5
+    btst    #3,apu_en
+    beq.s   .n1
+    bsr.s   .lenload
+.n1:
+    st      env_start+3
+    rts
+.en:
+    andi.b  #$0F,d7
+    move.b  d7,apu_en
+    lea     apu_len,a0
+    moveq   #3,d6
+.e:
+    btst    d6,d7
+    bne.s   .ek
+    clr.b   0(a0,d6.w)
+.ek:
+    dbra    d6,.e
+    rts
+
+; apu_frame: one NES frame of the frame counter, then the YM registers
+apu_frame:
+    bsr.s   apu_quarter
+    bsr.s   apu_quarter
+    bsr.w   apu_half
+    bsr.s   apu_quarter
+    bsr.s   apu_quarter
+    bsr.w   apu_half
+    bra.w   ym_out
+
+apu_quarter:
+    moveq   #0,d0
+    bsr.s   env_q
+    moveq   #1,d0
+    bsr.s   env_q
+    moveq   #3,d0
+    bsr.s   env_q
+    tst.b   tri_rel             ; triangle linear counter
+    beq.s   .dec
+    moveq   #$7F,d1
+    and.b   apu_reg+8,d1
+    move.b  d1,tri_lin
+    bra.s   .ctl
+.dec:
+    tst.b   tri_lin
+    beq.s   .ctl
+    subq.b  #1,tri_lin
+.ctl:
+    btst    #7,apu_reg+8
+    bne.s   .r
+    sf      tri_rel
+.r:
+    rts
+
+env_q:                          ; d0 = channel: envelope step
+    lea     apu_reg,a0
+    move.w  d0,d1
+    lsl.w   #2,d1
+    move.b  0(a0,d1.w),d2
+    lea     env_start,a0
+    lea     env_div,a1
+    lea     env_decay,a2
+    tst.b   0(a0,d0.w)
+    beq.s   .ns
+    sf      0(a0,d0.w)
+    move.b  #15,0(a2,d0.w)
+    moveq   #15,d3
+    and.b   d2,d3
+    move.b  d3,0(a1,d0.w)
+    rts
+.ns:
+    tst.b   0(a1,d0.w)
+    bne.s   .dv
+    moveq   #15,d3
+    and.b   d2,d3
+    move.b  d3,0(a1,d0.w)
+    tst.b   0(a2,d0.w)
+    beq.s   .lp
+    subq.b  #1,0(a2,d0.w)
+    rts
+.lp:
+    btst    #5,d2
+    beq.s   .x
+    move.b  #15,0(a2,d0.w)
+.x:
+    rts
+.dv:
+    subq.b  #1,0(a1,d0.w)
+    rts
+
+apu_half:
+    lea     apu_len,a0
+    btst    #5,apu_reg+0
+    bne.s   .h0
+    tst.b   (a0)
+    beq.s   .h0
+    subq.b  #1,(a0)
+.h0:
+    btst    #5,apu_reg+4
+    bne.s   .h1
+    tst.b   1(a0)
+    beq.s   .h1
+    subq.b  #1,1(a0)
+.h1:
+    btst    #7,apu_reg+8
+    bne.s   .h2
+    tst.b   2(a0)
+    beq.s   .h2
+    subq.b  #1,2(a0)
+.h2:
+    btst    #5,apu_reg+$0C
+    bne.s   .h3
+    tst.b   3(a0)
+    beq.s   .h3
+    subq.b  #1,3(a0)
+.h3:
+    moveq   #0,d0
+    bsr.s   sweep
+    moveq   #1,d0
+    bra.w   sweep
+
+sweep:                          ; d0 = pulse channel
+    lea     apu_reg,a0
+    move.w  d0,d1
+    lsl.w   #2,d1
+    move.b  1(a0,d1.w),d2
+    lea     sw_div,a1
+    tst.b   0(a1,d0.w)
+    bne.s   .nod
+    tst.b   d2
+    bpl.s   .nod
+    moveq   #7,d3
+    and.b   d2,d3
+    beq.s   .nod
+    bsr.s   sweep_target
+    bne.s   .nod
+    tst.w   d4
+    bpl.s   .pos
+    moveq   #0,d4
+.pos:
+    lea     apu_per,a0
+    move.w  d0,d1
+    add.w   d1,d1
+    move.w  d4,0(a0,d1.w)
+.nod:
+    lea     sw_rel,a0
+    tst.b   0(a1,d0.w)
+    beq.s   .rl
+    tst.b   0(a0,d0.w)
+    bne.s   .rl
+    subq.b  #1,0(a1,d0.w)
+    rts
+.rl:
+    move.b  d2,d3
+    lsr.b   #4,d3
+    andi.b  #7,d3
+    move.b  d3,0(a1,d0.w)
+    sf      0(a0,d0.w)
+    rts
+
+; sweep_target: d0 = pulse channel -> d4.w = sweep target, Z clear when
+; the channel is muted (period below 8 or target above $7FF). Uses d1, d3-d6.
+sweep_target:
+    lea     apu_per,a0
+    move.w  d0,d1
+    add.w   d1,d1
+    move.w  0(a0,d1.w),d4
+    lea     apu_reg,a0
+    move.w  d0,d1
+    lsl.w   #2,d1
+    move.b  1(a0,d1.w),d6
+    moveq   #7,d1
+    and.b   d6,d1
+    move.w  d4,d3
+    lsr.w   d1,d3
+    sf      d5
+    cmpi.w  #8,d4
+    bcs.s   .m
+    btst    #3,d6
+    beq.s   .add
+    sub.w   d3,d4
+    tst.w   d0
+    bne.s   .chk
+    subq.w  #1,d4
+    bra.s   .chk
+.add:
+    add.w   d3,d4
+.chk:
+    cmpi.w  #$7FF,d4
+    ble.s   .ok
+.m:
+    st      d5
+.ok:
+    tst.b   d5
+    rts
+
+; ym_out: the YM registers 0-10 for the present state, to ym_shadow and the chip
+ym_out:
+    lea     ym_shadow,a2
+    clr.l   (a2)
+    clr.l   4(a2)
+    clr.l   8(a2)
+    moveq   #$3F,d7             ; mixer: everything off
+    moveq   #0,d0
+    bsr.w   ym_pulse
+    moveq   #1,d0
+    bsr.w   ym_pulse
+    moveq   #0,d6               ; channel C volume
+    tst.b   apu_len+2
+    beq.s   .nt
+    tst.b   tri_lin
+    beq.s   .nt
+    moveq   #7,d1
+    and.b   apu_reg+$0B,d1
+    lsl.w   #8,d1
+    move.b  apu_reg+$0A,d1
+    cmpi.w  #2,d1
+    bcs.s   .nt
+    addq.w  #1,d1
+    mulu    #TRI_K,d1
+    lsr.l   #8,d1
+    lsr.l   #4,d1
+    move.b  d1,4(a2)
+    lsr.w   #8,d1
+    andi.b  #$0F,d1
+    move.b  d1,5(a2)
+    moveq   #TRI_VOL,d6
+    bclr    #2,d7
+.nt:
+    tst.b   apu_len+3
+    beq.s   .nn
+    moveq   #3,d0
+    bsr.w   envvol
+    tst.b   d1
+    beq.s   .nn
+    moveq   #15,d2
+    and.b   apu_reg+$0E,d2
+    lea     noise_ym,a0
+    move.b  0(a0,d2.w),6(a2)
+    bclr    #5,d7
+    cmp.b   d6,d1
+    bls.s   .nn
+    move.b  d1,d6
+.nn:
+    move.b  d6,10(a2)
+    ori.b   #$C0,d7
+    move.b  d7,7(a2)
+ym_write:                       ; ym_shadow -> YM registers 0-10
+    move.w  sr,-(sp)
+    ori.w   #$0700,sr           ; nothing else may pick a YM register meanwhile
+    lea     $ffff8800.w,a0
+    lea     ym_shadow,a2
+    moveq   #0,d0
+    moveq   #10,d1
+.wr:
+    move.b  d0,(a0)
+    move.b  (a2)+,2(a0)
+    addq.b  #1,d0
+    dbra    d1,.wr
+    move.w  (sp)+,sr
+    rts
+ym_pulse:                       ; d0 = pulse channel
+    lea     apu_len,a0
+    tst.b   0(a0,d0.w)
+    beq.s   .px
+    bsr.w   sweep_target
+    bne.s   .px
+    lea     apu_per,a0
+    move.w  d0,d1
+    add.w   d1,d1
+    move.w  0(a0,d1.w),d1
+    addq.w  #1,d1
+    mulu    #PULSE_K,d1
+    lsr.l   #8,d1
+    lsr.l   #4,d1
+    move.w  d0,d2
+    add.w   d2,d2
+    move.b  d1,0(a2,d2.w)
+    lsr.w   #8,d1
+    andi.b  #$0F,d1
+    move.b  d1,1(a2,d2.w)
+    bsr.s   envvol
+    move.b  d1,8(a2,d0.w)
+    bclr    d0,d7
+.px:
+    rts
+
+envvol:                         ; d0 = channel (0, 1, 3) -> d1 = YM level
+    lea     apu_reg,a0
+    move.w  d0,d1
+    lsl.w   #2,d1
+    move.b  0(a0,d1.w),d2
+    moveq   #15,d1
+    btst    #4,d2
+    beq.s   .dec
+    and.b   d2,d1
+    bra.s   .v
+.dec:
+    lea     env_decay,a0
+    move.b  0(a0,d0.w),d1
+.v:
+    lea     voltab,a0
+    move.b  0(a0,d1.w),d1
+    rts
+
+ym_silence:
+    lea     ym_shadow,a0
+    clr.l   (a0)
+    clr.l   4(a0)
+    clr.l   8(a0)
+    move.b  #$FF,7(a0)
+    bra.w   ym_write
 """
 
 

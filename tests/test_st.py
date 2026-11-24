@@ -313,3 +313,80 @@ class StTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def sound_rom(seed=1, frames=48):
+    """Each NMI writes a few APU registers from a table (random, fixed)."""
+    import random
+    rnd = random.Random(seed)
+    regs = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0x0A, 0x0B, 0x0C, 0x0E, 0x0F]
+    data = []
+    for f in range(frames):
+        w = [(0x15, 0x0F)] if f % 16 == 0 else []
+        for _ in range(rnd.randint(0, 4)):
+            r = rnd.choice(regs)
+            v = rnd.randint(0, 255)
+            if r in (3, 7, 0x0B):
+                v &= 0x3F       # low pitches, long notes: keep them audible
+            w.append((r, v))
+        if f % 16 == 9:
+            w.append((0x15, rnd.randint(0, 15)))
+        data.append(len(w))
+        for r, v in w:
+            data += [r, v]
+    a = Asm(0xC000)
+    L, op = a.label, a.op
+    L("reset"); op("SEI"); op("CLD"); op("LDX", "imm", 0xFF); op("TXS")
+    op("LDA", "imm", "<data"); op("STA", "zp", 0x20)
+    op("LDA", "imm", ">data"); op("STA", "zp", 0x21)
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    L("idle"); op("JMP", "abs", "idle")
+    L("nmi")
+    op("INC", "zp", 0x11)
+    op("LDY", "imm", 0); op("LDA", "indy", 0x20); op("TAX"); op("INY")
+    L("lp"); op("CPX", "imm", 0); op("BEQ", "rel", "done")
+    op("LDA", "indy", 0x20); op("STA", "zp", 0x10); op("INY")
+    op("LDA", "indy", 0x20); op("INY"); op("STY", "zp", 0x12)
+    op("LDY", "zp", 0x10); op("STA", "absy", 0x4000); op("LDY", "zp", 0x12)
+    op("DEX"); op("JMP", "abs", "lp")
+    L("done"); op("TYA"); op("CLC"); op("ADC", "zp", 0x20); op("STA", "zp", 0x20)
+    op("LDA", "zp", 0x21); op("ADC", "imm", 0); op("STA", "zp", 0x21)
+    op("CMP", "imm", ">dend"); op("BNE", "rel", "ok")
+    op("LDA", "zp", 0x20); op("CMP", "imm", "<dend"); op("BNE", "rel", "ok")
+    op("LDA", "imm", "<data"); op("STA", "zp", 0x20)
+    op("LDA", "imm", ">data"); op("STA", "zp", 0x21)
+    L("ok"); op("RTI")
+    L("data"); a.byte(*data)
+    L("dend")
+    code = a.assemble()
+    bank = bytearray(0x4000)
+    bank[:len(code)] = code
+    lab = a.labels
+    bank[0x3FFA:] = bytes([lab["nmi"] & 255, lab["nmi"] >> 8, lab["reset"] & 255,
+                           lab["reset"] >> 8, lab["nmi"] & 255, lab["nmi"] >> 8])
+    return ines([bytes(bank)], 0)
+
+
+class SoundTest(unittest.TestCase):
+    def test_ym_registers_follow_the_model(self):
+        """The 68000 APU code against tools/st/apu.py, frame by frame."""
+        from tools.st.apu import Apu
+        for seed in (1, 2, 3):
+            rom = sound_rom(seed)
+            nes = NES(rom)
+            groups = {}
+            nes.bus.on_io = lambda addr, w, v: groups.setdefault(nes.bus.ram[0x11], []).append(
+                (addr, v)) if w and 0x4000 <= addr < 0x4018 and addr not in (0x4014, 0x4016) else None
+            for _ in range(110):
+                nes.run_frame()
+            h = StHarness(build_program(rom, trace_of(rom, 10), test=True))
+            model = Apu()
+            model.frame()
+            for j in range(1, 100):
+                h.run_nmis(1)
+                got = list(h.peek("ym_shadow", 11))
+                want = model.ym()
+                self.assertEqual(got, want, f"seed {seed}, after NMI {j}: YM {got} not {want}")
+                for addr, v in groups.get(j, []):
+                    model.write(addr, v)
+                model.frame()

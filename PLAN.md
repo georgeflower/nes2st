@@ -323,6 +323,15 @@ Translator tuning (general, for all games):
 
 Next:
 
+Sound (done): the APU's registers are kept as written; once a NES frame
+the frame counter runs (4 quarter-frame steps: envelopes and the
+triangle's linear counter; 2 half-frame steps: length counters and
+sweeps) and the result is written to the YM (pulse 1 -> A, pulse 2 -> B,
+triangle -> C, noise -> the noise generator on C). The model in
+`tools/st/apu.py` and the 68000 code are checked against each other on
+random register writes, every frame. Not yet: duty cycles (the YM only
+has square waves), the DMC, music at its own pace when the game is slow.
+
 1. Small left-overs: register saves in io_read/io_write (about 2 % of
    the time), PHP/PLP done inline (about 2 %).
 2. Vertical scrolling draws every line each frame: move the lines that
