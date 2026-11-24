@@ -535,15 +535,53 @@ class Translator:
             self.o("addq.b #1,d6")
             self.o("move.b 0(a2,d6.w),d0")
             return self.nz("d0", F, free, True)
-        if mn == "PHP":
-            self.o("jsr php_get")
+        if mn == "PHP":             # php_get, inline
+            self.n_local += 1
+            n = self.n_local
+            self.o("moveq #$30,d7")
+            self.o("tst.b d5")
+            self.o(f"beq.s .h{n}c")
+            self.o("ori.b #$01,d7")
+            self.lines.append(f".h{n}c:")
+            self.o("tst.b d4")
+            self.o(f"bne.s .h{n}z")
+            self.o("ori.b #$02,d7")
+            self.lines.append(f".h{n}z:")
+            self.o("tst.w d4")
+            self.o(f"bpl.s .h{n}n")
+            self.o("ori.b #$80,d7")
+            self.lines.append(f".h{n}n:")
+            self.o("tst.b d3")
+            self.o(f"beq.s .h{n}v")
+            self.o("ori.b #$40,d7")
+            self.lines.append(f".h{n}v:")
+            self.o(f"or.b {VAR_IFLAGS}(a6),d7")
             self.o("move.b d7,0(a2,d6.w)")
             self.o("subq.b #1,d6")
             return {}
-        if mn == "PLP":
+        if mn == "PLP":             # plp_set, inline, only the flags still needed
+            self.n_local += 1
+            n = self.n_local
             self.o("addq.b #1,d6")
             self.o("move.b 0(a2,d6.w),d7")
-            self.o("jsr plp_set")
+            if F & FC:
+                self.o("btst #0,d7")
+                self.o("sne d5")
+            if F & FV:
+                self.o("btst #6,d7")
+                self.o("sne d3")
+            if F & (FN | FZ):
+                self.o("moveq #1,d4")
+                self.o("btst #1,d7")
+                self.o(f"beq.s .h{n}z")
+                self.o("moveq #0,d4")
+                self.lines.append(f".h{n}z:")
+                self.o("btst #7,d7")
+                self.o(f"beq.s .h{n}n")
+                self.o("ori.w #$8000,d4")
+                self.lines.append(f".h{n}n:")
+            self.o("andi.b #$0C,d7")
+            self.o(f"move.b d7,{VAR_IFLAGS}(a6)")
             return {}
         if mn in ("CLC", "SEC"):
             if F & FC:

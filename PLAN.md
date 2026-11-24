@@ -346,8 +346,11 @@ Drawing, round three:
 - Not done: the 8-sprites-a-line limit. Showing all 64 looks better than
   the NES's flicker, and the tracer's pictures do the same.
 
-1. Small left-overs: register saves in io_read/io_write (about 2 % of
-   the time), PHP/PLP done inline (about 2 %).
+1. Done, small left-overs: io_read/io_write save only the registers each
+   path uses (PPU writes: two instead of four; $2007 first in the
+   compare chain), PHP and PLP inline (PLP sets only the flags still
+   needed). Measured: title 34.3 -> 34.7 frames a second, play unchanged
+   at 31.4 (the frames still fall on the same VBLs).
 2. Horizontal screen scrolling: fine x changes every frame, so the whole
    part is drawn with the shifting line routine; moving lines sideways
    does not work on bit planes, so look at drawing it faster.

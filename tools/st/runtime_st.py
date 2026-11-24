@@ -558,8 +558,8 @@ v_inc:
     rts
 
 ; io_read: a0.w = address -> d7.b
-io_read:
-    movem.l d6/a0,-(sp)
+io_read:                        ; saves d6; .r4 and .r7 save a0 too
+    move.l  d6,-(sp)
     move.w  a0,d6
     cmpi.w  #$4000,d6
     bcc.w   .apu
@@ -583,12 +583,14 @@ io_read:
     move.b  d7,ppu_openbus
     bra.w   .out
 .r4:
+    move.l  a0,-(sp)
     moveq   #0,d6
     move.b  ppu_oamaddr,d6
     lea     oam,a0
     move.b  0(a0,d6.w),d7
-    bra.w   .out
+    bra.w   .outa
 .r7:
+    move.l  a0,-(sp)
     move.w  ppu_v,d6
     andi.w  #$3FFF,d6
     cmpi.w  #$3F00,d6
@@ -607,7 +609,7 @@ io_read:
     move.b  (a0),ppu_buf
 .r7i:
     bsr.w   v_inc
-    bra.s   .out
+    bra.s   .outa
 .apu:
     cmpi.w  #$4016,d6
     bne.s   .n16
@@ -630,8 +632,10 @@ io_read:
     bra.s   .out
 .zero:
     clr.b   d7
+.outa:
+    move.l  (sp)+,a0
 .out:
-    movem.l (sp)+,d6/a0
+    move.l  (sp)+,d6
     rts
 
 ; io_write: a0.w = address, d7.b = value. A mapper write sets a3.
@@ -641,22 +645,36 @@ io_write_rmw2:
     sf      rmw2
     rts
 
-io_write:
-    movem.l d5-d6/a0-a1,-(sp)
+io_write:                       ; saves d5-d6; paths that use a0/a1 save them too
+    movem.l d5-d6,-(sp)
     move.w  a0,d6
     cmpi.w  #$8000,d6
-    bcc.w   mapper_write
+    bcc.w   .map
     cmpi.w  #$4000,d6
-    bcc.w   .apu
+    bcc.w   .apu0
     andi.w  #7,d6
     move.b  d7,ppu_openbus
-    add.w   d6,d6
-    lea     .wtab,a1
-    move.w  0(a1,d6.w),d6
-    jmp     0(a1,d6.w)
-.wtab:
-    dc.w    .w0-.wtab,.w1-.wtab,.out-.wtab,.w3-.wtab
-    dc.w    .w4-.wtab,.w5-.wtab,.w6-.wtab,.w7-.wtab
+    cmpi.b  #7,d6               ; most used first
+    beq.w   .w7
+    cmpi.b  #6,d6
+    beq.w   .w6
+    tst.b   d6
+    beq.s   .w0
+    cmpi.b  #5,d6
+    beq.w   .w5
+    cmpi.b  #1,d6
+    beq.s   .w1
+    cmpi.b  #3,d6
+    beq.s   .w3
+    cmpi.b  #4,d6
+    beq.s   .w4
+    bra.w   .out2
+.map:
+    movem.l a0-a1,-(sp)
+    bra.w   mapper_write
+.apu0:
+    movem.l a0-a1,-(sp)
+    bra.w   .apu
 .w0:
     move.b  d7,ppu_ctrl
     moveq   #3,d5
@@ -667,14 +685,15 @@ io_write:
     andi.w  #$73FF,d6
     or.w    d5,d6
     move.w  d6,ppu_t
-    bra.w   .out
+    bra.w   .out2
 .w1:
     move.b  d7,ppu_mask
-    bra.w   .out
+    bra.w   .out2
 .w3:
     move.b  d7,ppu_oamaddr
-    bra.w   .out
+    bra.w   .out2
 .w4:
+    movem.l a0-a1,-(sp)
     moveq   #0,d6
     move.b  ppu_oamaddr,d6
     lea     oam,a0
@@ -695,7 +714,7 @@ io_write:
     and.b   d7,d5
     move.b  d5,ppu_finex
     st      ppu_w
-    bra.w   .out
+    bra.w   .out2
 .w5b:
     moveq   #7,d5
     and.b   d7,d5
@@ -710,7 +729,7 @@ io_write:
     or.w    d5,d6
     move.w  d6,ppu_t
     sf      ppu_w
-    bra.w   .out
+    bra.w   .out2
 .w6:
     tst.b   ppu_w
     bne.s   .w6b
@@ -722,7 +741,7 @@ io_write:
     or.w    d5,d6
     move.w  d6,ppu_t
     st      ppu_w
-    bra.w   .out
+    bra.w   .out2
 .w6b:
     move.w  ppu_t,d6
     andi.w  #$7F00,d6
@@ -731,11 +750,12 @@ io_write:
     move.w  d6,ppu_v
     sf      ppu_w
     tst.b   split_flag
-    beq.w   .out
+    beq.w   .out2
     st      wrote2006
     move.w  d6,v2006
-    bra.w   .out
+    bra.w   .out2
 .w7:
+    movem.l a0-a1,-(sp)
     move.w  ppu_v,d6
     andi.w  #$3FFF,d6
     move.w  d6,d5
@@ -849,7 +869,9 @@ io_write:
     addq.b  #1,d5
     dbra    d6,.dl
 .out:
-    movem.l (sp)+,d5-d6/a0-a1
+    movem.l (sp)+,a0-a1
+.out2:
+    movem.l (sp)+,d5-d6
     rts
 """
 
@@ -952,7 +974,8 @@ mir_tab:
 .apply:
     bsr.w   mmc1_apply
 .out:
-    movem.l (sp)+,d5-d6/a0-a1
+    movem.l (sp)+,a0-a1
+    movem.l (sp)+,d5-d6
     rts
 
 ; mmc1_full: d5 = the 5-bit value, a0 = address: load the register it picks
@@ -998,7 +1021,8 @@ mmc1_apply:
             body = """mapper_write:
     move.b  d7,d6
     bsr.w   set_bank
-    movem.l (sp)+,d5-d6/a0-a1
+    movem.l (sp)+,a0-a1
+    movem.l (sp)+,d5-d6
     rts
 """
         elif self.mapper == 7:
@@ -1013,12 +1037,14 @@ mmc1_apply:
     andi.b  #7,d6
     add.b   d6,d6
     bsr.w   set_bank
-    movem.l (sp)+,d5-d6/a0-a1
+    movem.l (sp)+,a0-a1
+    movem.l (sp)+,d5-d6
     rts
 """
         else:   # NROM, CNROM (CHR banks are not handled)
             body = """mapper_write:
-    movem.l (sp)+,d5-d6/a0-a1
+    movem.l (sp)+,a0-a1
+    movem.l (sp)+,d5-d6
     rts
 """
         if self.mapper != 1:
