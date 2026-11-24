@@ -66,7 +66,8 @@ def bss_layout():
            ("sp_chg", 1, 1), ("skipped", 1, 1), ("frame_t0", 4, 4),
            ("apu_reg", 24, 2), ("apu_len", 4, 2), ("env_start", 4, 2), ("env_div", 4, 2),
            ("env_decay", 4, 2), ("apu_per", 4, 2), ("sw_div", 2, 2), ("sw_rel", 2, 2),
-           ("ym_shadow", 12, 2), ("apu_en", 1, 1), ("tri_lin", 1, 1), ("tri_rel", 1, 1), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
+           ("ym_shadow", 12, 2), ("full_a", 1, 1), ("full_b", 1, 1), ("par_both", 1, 1),
+           ("old_par", 20, 4), ("rg_delta", 2, 2), ("rg_s0", 2, 2), ("rg_s1", 2, 2), ("apu_en", 1, 1), ("tri_lin", 1, 1), ("tri_rel", 1, 1), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
            ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1),
            ("fatal_txt", 16, 2), ("last_interp", 2, 2), ("ap_ptr", 4, 4), ("fs_done", 1, 1)]
     out += [(n, 4, 4) for n in longs] + [(n, 2, 2) for n in words] + [(n, 1, 1) for n in bytes_]
@@ -1185,47 +1186,66 @@ render_frame:
     bsr.w   build_palette
 .pal:
     bsr.w   frame_params
-    ; anything that moves the whole picture: draw every line again
-    lea     cur_par,a0
-    lea     last_par,a1
-    moveq   #PAR_LONGS-1,d0
-.cmp:
-    move.l  (a0)+,d1
-    cmp.l   (a1)+,d1
-    dbne    d0,.cmp
-    beq.s   .same
-    st      bg_full
-    lea     cur_par,a0
-    lea     last_par,a1
+    ; what moved: above the split, below it, or everything (then every
+    ; line of that part is drawn again)
+    sf      full_a
+    sf      full_b
+    move.l  cur_par,d1          ; background on, split, split line
+    cmp.l   last_par,d1
+    bne.s   .both
+    move.l  cur_par+12,d1       ; mirroring
+    cmp.l   last_par+12,d1
+    bne.s   .both
+    move.l  cur_par+16,d1
+    cmp.l   last_par+16,d1
+    bne.s   .both
+    tst.b   chr_dirty
+    bne.s   .both
+    move.l  cur_par+4,d1        ; scroll above the split
+    cmp.l   last_par+4,d1
+    beq.s   .a
+    st      full_a
+.a:
+    move.l  cur_par+8,d1        ; scroll below it
+    cmp.l   last_par+8,d1
+    beq.s   .cpy
+    st      full_b
+    sf      par_both
+    bra.s   .cpy
+.both:
+    st      full_a
+    st      full_b
+    st      par_both
+.cpy:
+    lea     last_par,a0
+    lea     old_par,a1
+    lea     cur_par,a2
     moveq   #PAR_LONGS-1,d0
 .cp:
-    move.l  (a0)+,(a1)+
+    move.l  (a0),(a1)+
+    move.l  (a2)+,(a0)+
     dbra    d0,.cp
-.same:
     tst.b   chr_dirty
     beq.s   .chr
-    st      bg_full
     addq.w  #1,chr_gen
 .chr:
     tst.b   cur_par             ; background on?
-    beq.s   .nobg
-    move.w  cur_par+4,rg_v      ; top part: frame-start scroll
-    clr.w   rg_y
+    beq.w   .nobg
+    move.b  full_a,bg_full
+    clr.w   rg_y                ; top part: frame-start scroll
     move.w  cur_par+2,rg_y1
-    move.b  cur_par+6,rg_fx
-    move.b  cur_par+7,rg_ctrl
-    bsr.w   bg_region
+    moveq   #4,d0
+    bsr.w   region
     tst.b   cur_par+1
     beq.s   .bgdone
-    move.w  cur_par+8,rg_v      ; below the split
-    move.w  cur_par+2,rg_y
+    move.b  full_b,bg_full
+    move.w  cur_par+2,rg_y      ; below the split
     move.w  #240,rg_y1
-    move.b  cur_par+10,rg_fx
-    move.b  cur_par+11,rg_ctrl
-    bsr.w   bg_region
+    moveq   #8,d0
+    bsr.w   region
     bra.s   .bgdone
 .nobg:
-    tst.b   bg_full
+    tst.b   full_a
     beq.s   .bgdone
     bsr.w   clear_bg
 .bgdone:
@@ -1307,6 +1327,179 @@ frame_params:
     and.b   ppu_ctrl,d0
     move.b  d0,11(a0)
 .done:
+    rts
+
+; region: one part of the picture (d0 = 4: above the split, 8: below;
+; rg_y..rg_y1 its NES lines, bg_full set when it moved). When it moved
+; only up or down, the lines still on show are moved in bgbuf and only the
+; new ones drawn.
+region:
+    lea     cur_par,a0
+    lea     old_par,a1
+    move.w  0(a0,d0.w),rg_v
+    move.b  2(a0,d0.w),rg_fx
+    move.b  3(a0,d0.w),rg_ctrl
+    tst.b   bg_full
+    beq.w   bg_region
+    tst.b   par_both
+    bne.w   bg_region
+    move.w  2(a0,d0.w),d1       ; same fine x and pattern table
+    cmp.w   2(a1,d0.w),d1
+    bne.w   bg_region
+    move.w  0(a0,d0.w),d4
+    move.w  0(a1,d0.w),d3
+    move.w  d4,d1               ; same horizontal scroll
+    eor.w   d3,d1
+    andi.w  #$041F,d1
+    bne.w   bg_region
+    bsr.w   vpos
+    move.w  d0,d2               ; new position
+    bmi.w   bg_region
+    move.w  d3,d4
+    bsr.w   vpos
+    tst.w   d0
+    bmi.w   bg_region
+    sub.w   d0,d2               ; lines moved (down the picture)
+    cmpi.w  #240,d2
+    ble.s   .d1
+    subi.w  #480,d2
+.d1:
+    cmpi.w  #-240,d2
+    bge.s   .d2
+    addi.w  #480,d2
+.d2:
+    tst.w   d2
+    beq.w   bg_region
+    ; the part's lines on the ST screen: s0..s1
+    move.w  rg_y,d5
+    cmpi.w  #TOP,d5
+    bcc.s   .s0
+    move.w  #TOP,d5
+.s0:
+    move.w  rg_y1,d6
+    cmpi.w  #TOP+200,d6
+    bls.s   .s1
+    move.w  #TOP+200,d6
+.s1:
+    move.w  d6,d7
+    sub.w   d5,d7               ; lines on show
+    ble.w   bg_region
+    move.w  d2,d1
+    bpl.s   .ab
+    neg.w   d1
+.ab:
+    cmp.w   d7,d1
+    bcc.w   bg_region           ; moved further than the part is high
+    move.w  d2,rg_delta
+    movem.w d5-d6,rg_s0
+    ; move the lines
+    sub.w   d1,d7
+    subq.w  #1,d7               ; lines to move - 1
+    move.w  d5,d0
+    subi.w  #TOP,d0
+    mulu    #160,d0
+    lea     bgbuf+16,a0
+    adda.l  d0,a0               ; first line of the part
+    move.w  d1,d0
+    mulu    #160,d0
+    tst.w   d2
+    bmi.s   .back
+    lea     0(a0,d0.l),a1       ; from further down
+.fw:
+    bsr.w   move_line
+    lea     160(a0),a0
+    lea     160(a1),a1
+    dbra    d7,.fw
+    move.w  rg_s1,d0            ; new lines at the bottom
+    move.w  d0,d6
+    sub.w   rg_delta,d0
+    bra.s   .new
+.back:
+    move.w  d6,d3               ; from the bottom up
+    sub.w   d5,d3
+    subq.w  #1,d3
+    mulu    #160,d3
+    adda.l  d3,a0               ; last line of the part
+    movea.l a0,a1
+    suba.l  d0,a1               ; from further up
+.bw:
+    bsr.w   move_line
+    lea     -160(a0),a0
+    lea     -160(a1),a1
+    dbra    d7,.bw
+    move.w  rg_s0,d0            ; new lines at the top
+    move.w  d0,d6
+    sub.w   rg_delta,d6
+.new:                           ; draw NES lines d0..d6 of the part
+    move.w  d0,d2
+    move.w  rg_y,d5
+    move.w  rg_y1,-(sp)
+    move.w  d2,d1
+    sub.w   d5,d1               ; lines from the part's top
+    move.w  rg_v,d4
+    move.w  d4,-(sp)
+    bra.s   .adv
+.al:
+    bsr.w   inc_y               ; (uses d0)
+.adv:
+    dbra    d1,.al
+    move.w  d4,rg_v
+    move.w  d2,rg_y
+    move.w  d6,rg_y1
+    bsr.w   bg_region           ; bg_full is set: draws them
+    move.w  (sp)+,rg_v          ; then the whole part for changed rows
+    move.w  (sp)+,rg_y1
+    move.w  d5,rg_y
+    move.w  rg_s0,d0            ; every line on show changed
+    move.w  rg_s1,d1
+    sub.w   d0,d1
+    subq.w  #1,d1
+    subi.w  #TOP,d0
+    lea     linecopy,a0
+    adda.w  d0,a0
+.mk:
+    st      (a0)
+    st      200(a0)
+    addq.l  #1,a0
+    dbra    d1,.mk
+    sf      bg_full
+    st      any_dirty
+    bra.w   bg_region
+
+; move_line: 128 bytes from a1 to a0 (the NES part of a line)
+move_line:
+    movem.l d0-d6/a2-a4,-(sp)
+    movem.l (a1),d0-d6/a2
+    movem.l d0-d6/a2,(a0)
+    movem.l 32(a1),d0-d6/a2
+    movem.l d0-d6/a2,32(a0)
+    movem.l 64(a1),d0-d6/a2
+    movem.l d0-d6/a2,64(a0)
+    movem.l 96(a1),d0-d6/a2
+    movem.l d0-d6/a2,96(a0)
+    movem.l (sp)+,d0-d6/a2-a4
+    rts
+
+; vpos: d4.w = v -> d0.w = its line in the 480-line picture of two
+; nametables one above the other, or -1 in the attribute rows. Uses d1.
+vpos:
+    move.w  d4,d0
+    lsr.w   #5,d0
+    andi.w  #31,d0
+    cmpi.w  #30,d0
+    bcc.s   .bad
+    lsl.w   #3,d0
+    move.w  d4,d1
+    rol.w   #4,d1
+    andi.w  #7,d1
+    add.w   d1,d0
+    btst    #11,d4
+    beq.s   .r
+    addi.w  #240,d0
+.r:
+    rts
+.bad:
+    moveq   #-1,d0
     rts
 
 ; clear_bg: the NES part of the background picture to colour 0
@@ -2034,54 +2227,71 @@ nearest:
     def sprites(self):
         variants = []
         table = []
-        for pal0 in (0, 1):
-            for mode in (0, 1, 2):          # 0: on a byte, 1: shifted, 2: shifted into two bytes
-                for hflip in (0, 1):
-                    n = len(table)
-                    table.append(f"    dc.l    .v{n}")
-                    v = [f".v{n}:", f".v{n}r:",
-                         "    moveq   #0,d5", "    move.b  (a4)+,d5",
-                         "    moveq   #0,d2", "    move.b  0(a0,d5.w),d2",
-                         "    moveq   #0,d3", "    move.b  8(a0,d5.w),d3"]
-                    if hflip:
-                        v += ["    addi.w  #1024,d2", "    move.b  0(a1,d2.w),d2", "    andi.w  #$FF,d2",
-                              "    addi.w  #1024,d3", "    move.b  0(a1,d3.w),d3", "    andi.w  #$FF,d3"]
-                    v += ["    move.w  d2,d4", "    or.w    d3,d4", f"    beq.w   .v{n}s"]
-                    if pal0:
-                        v += ["    moveq   #0,d6", "    move.b  d2,d6", "    lsl.w   #8,d6",
-                              "    move.b  d3,d6"]
-                    else:
-                        v += ["    move.w  d2,d5", "    and.w   d3,d5", "    lsl.w   #2,d5",
-                              "    move.l  0(a1,d5.w),d6", "    and.l   8(a6),d6",
-                              "    move.w  d3,d5", "    not.w   d5", "    and.w   d2,d5",
-                              "    lsl.w   #2,d5", "    move.l  0(a1,d5.w),d5", "    and.l   0(a6),d5",
-                              "    or.l    d5,d6", "    not.w   d2", "    and.w   d3,d2",
-                              "    lsl.w   #2,d2", "    move.l  0(a1,d2.w),d5", "    and.l   4(a6),d5",
-                              "    or.l    d5,d6"]
-                    v += ["    lsl.w   #2,d4", "    move.l  0(a1,d4.w),d4"]
-                    if mode == 0:
-                        v += ["    not.l   d4", "    movep.l 0(a2),d5", "    and.l   d4,d5",
-                              "    or.l    d6,d5", "    movep.l d5,0(a2)"]
-                    else:
-                        v += ["    move.l  d6,d2", "    lsr.l   d0,d2", "    and.l   12(a6),d2",
-                              "    move.l  d4,d3", "    lsr.l   d0,d3", "    and.l   12(a6),d3",
-                              "    not.l   d3", "    movep.l 0(a2),d5", "    and.l   d3,d5",
+
+        def bgcut(areg):
+            """Cut the planes (d2) and mask (d3) by the background's opaque
+            pixels at the same place in bgbuf (for sprites behind it)."""
+            return [f"    move.l  {areg},d5", "    add.l   28(a6),d5", "    movea.l d5,a5",
+                    "    movep.l 0(a5),d5", "    move.w  d5,-(sp)", "    swap    d5",
+                    "    or.w    (sp)+,d5", "    move.w  d5,-(sp)", "    lsr.w   #8,d5",
+                    "    or.b    1(sp),d5", "    addq.l  #2,sp", "    andi.w  #$FF,d5",
+                    "    lsl.w   #2,d5", "    move.l  0(a1,d5.w),d5", "    not.l   d5",
+                    "    and.l   d5,d2", "    and.l   d5,d3"]
+        for prio in (0, 1):
+            for pal0 in (0, 1):
+                for mode in (0, 1, 2):      # 0: on a byte, 1: shifted, 2: shifted into two bytes
+                    for hflip in (0, 1):
+                        n = len(table)
+                        table.append(f"    dc.l    .v{n}")
+                        v = [f".v{n}:", f".v{n}r:",
+                             "    moveq   #0,d5", "    move.b  (a4)+,d5",
+                             "    moveq   #0,d2", "    move.b  0(a0,d5.w),d2",
+                             "    moveq   #0,d3", "    move.b  8(a0,d5.w),d3"]
+                        if hflip:
+                            v += ["    addi.w  #1024,d2", "    move.b  0(a1,d2.w),d2",
+                                  "    andi.w  #$FF,d2", "    addi.w  #1024,d3",
+                                  "    move.b  0(a1,d3.w),d3", "    andi.w  #$FF,d3"]
+                        v += ["    move.w  d2,d4", "    or.w    d3,d4", f"    beq.w   .v{n}s"]
+                        if pal0:
+                            v += ["    moveq   #0,d6", "    move.b  d2,d6", "    lsl.w   #8,d6",
+                                  "    move.b  d3,d6"]
+                        else:
+                            v += ["    move.w  d2,d5", "    and.w   d3,d5", "    lsl.w   #2,d5",
+                                  "    move.l  0(a1,d5.w),d6", "    and.l   8(a6),d6",
+                                  "    move.w  d3,d5", "    not.w   d5", "    and.w   d2,d5",
+                                  "    lsl.w   #2,d5", "    move.l  0(a1,d5.w),d5",
+                                  "    and.l   0(a6),d5", "    or.l    d5,d6", "    not.w   d2",
+                                  "    and.w   d3,d2", "    lsl.w   #2,d2", "    move.l  0(a1,d2.w),d5",
+                                  "    and.l   4(a6),d5", "    or.l    d5,d6"]
+                        v += ["    lsl.w   #2,d4", "    move.l  0(a1,d4.w),d4"]
+                        if mode == 0:
+                            v += ["    move.l  d6,d2", "    move.l  d4,d3"]
+                        else:
+                            v += ["    move.l  d6,d2", "    lsr.l   d0,d2", "    and.l   12(a6),d2",
+                                  "    move.l  d4,d3", "    lsr.l   d0,d3", "    and.l   12(a6),d3"]
+                        if prio:
+                            v += bgcut("a2")
+                        v += ["    not.l   d3", "    movep.l 0(a2),d5", "    and.l   d3,d5",
                               "    or.l    d2,d5", "    movep.l d5,0(a2)"]
-                    if mode == 2:
-                        v += ["    lsl.l   d1,d6", "    and.l   16(a6),d6", "    lsl.l   d1,d4",
-                              "    and.l   16(a6),d4", "    not.l   d4", "    movep.l 0(a3),d5",
-                              "    and.l   d4,d5", "    or.l    d6,d5", "    movep.l d5,0(a3)"]
-                    v += [f".v{n}s:", "    lea     160(a2),a2"]
-                    if mode == 2:
-                        v += ["    lea     160(a3),a3"]
-                    v += [f"    dbra    d7,.v{n}r", "    bra.w   .next"]
-                    variants += v
+                        if mode == 2:
+                            v += ["    move.l  d6,d2", "    lsl.l   d1,d2", "    and.l   16(a6),d2",
+                                  "    move.l  d4,d3", "    lsl.l   d1,d3", "    and.l   16(a6),d3"]
+                            if prio:
+                                v += bgcut("a3")
+                            v += ["    not.l   d3", "    movep.l 0(a3),d5", "    and.l   d3,d5",
+                                  "    or.l    d2,d5", "    movep.l d5,0(a3)"]
+                        v += [f".v{n}s:", "    lea     160(a2),a2"]
+                        if mode == 2:
+                            v += ["    lea     160(a3),a3"]
+                        v += [f"    dbra    d7,.v{n}r", "    bra.w   .next"]
+                        variants += v
         return """
 ; ---------------------------------------------------------------------------
 ; sprites
 ; ---------------------------------------------------------------------------
-; Each sprite is drawn by one of 12 loops (palette 0 or another; on a byte,
-; shifted, or shifted across two bytes; flipped or not), and leaves one
+; Each sprite is drawn by one of 24 loops (palette 0 or another; on a byte,
+; shifted, or shifted across two bytes; flipped or not; in front of or
+; behind the background), and leaves one
 ; rectangle in the spot list so the background can be put back.
 draw_sprites:
     move.l  clist,a0            ; this frame's list, sprite 63 first
@@ -2090,6 +2300,9 @@ draw_sprites:
     move.l  a0,sp_ent
     lea     rep_tab,a1
     lea     sp_par,a6
+    move.l  #bgbuf,d0           ; from the screen to the background copy
+    sub.l   scr_back,d0
+    move.l  d0,28(a6)
     bra.w   .next
 .spr:
     move.l  sp_ent,a5
@@ -2160,11 +2373,15 @@ draw_sprites:
 .nv:
     add.w   d1,d5
     adda.w  d5,a4
-    moveq   #0,d5               ; loop number: hflip + 2 * mode + 6 * palette 0
+    moveq   #0,d5               ; loop: hflip + 2 * mode + 6 * palette 0 + 12 * behind
     btst    #6,d3
     beq.s   .nh
     moveq   #1,d5
 .nh:
+    btst    #5,d3
+    beq.s   .front
+    addi.w  #12,d5
+.front:
     andi.w  #3,d3
     bne.s   .pq
     addq.w  #6,d5
@@ -2737,4 +2954,4 @@ ym_silence:
 
 
 def sprite_bss():
-    return [("sp_oam", 4), ("sp_line", 4), ("sp_par", 28), ("sp_n", 2)]
+    return [("sp_oam", 4), ("sp_line", 4), ("sp_par", 32), ("sp_n", 2)]

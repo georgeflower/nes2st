@@ -32,7 +32,7 @@ TILES = [
      0xF0, 0xF0, 0xF0, 0xF0, 0x0F, 0x0F, 0x0F, 0x0F],   # 6: cross
 ]
 SPRITES = [(40, 5, 0x00, 60), (80, 5, 0x41, 100), (20, 6, 0x82, 56), (150, 6, 0x03, 250),
-           (60, 6, 0xC1, 129), (100, 5, 0x02, 0)]
+           (60, 6, 0xE1, 129), (100, 5, 0x22, 0)]
 
 
 def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False):
@@ -115,7 +115,8 @@ def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False):
         op("LDA", "imm", 2); op("STA", "abs", 0x4014)
         op("LDA", "abs", 0x2002)
         op("LDA", "zp", 0x15); op("STA", "abs", 0x2005)
-        op("LDA", "imm", scroll_y); op("STA", "abs", 0x2005)
+        op("LDA", "zp", 0x11); op("LSR", "acc"); op("AND", "imm", 0x1F)   # vertical too
+        op("CLC"); op("ADC", "imm", scroll_y); op("STA", "abs", 0x2005)
         op("LDA", "imm", 0xA0 if tall else 0x80); op("STA", "abs", 0x2000)
         op("RTI")
     op("LDA", "imm", 2); op("STA", "abs", 0x4014)

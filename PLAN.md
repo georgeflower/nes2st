@@ -332,8 +332,25 @@ triangle -> C, noise -> the noise generator on C). The model in
 random register writes, every frame. Not yet: duty cycles (the YM only
 has square waves), the DMC, music at its own pace when the game is slow.
 
+Drawing, round three:
+
+- Sprites behind the background: 12 more generated loops; the sprite's
+  mask is cut by the background's opaque pixels, read from bgbuf.
+- The parts above and below the split are judged separately: Zelda's
+  status bar is no longer drawn again while the play area scrolls.
+- Vertical scrolling: when a part only moved up or down, its lines are
+  moved in bgbuf (about 600 cycles a line against about 2,000 to draw
+  one) and only the new lines are drawn. Zelda's vertical screen scroll
+  went from 10-18 to 26-33 frames a second, matching the tracer's
+  pictures pixel for pixel all the way.
+- Not done: the 8-sprites-a-line limit. Showing all 64 looks better than
+  the NES's flicker, and the tracer's pictures do the same.
+
 1. Small left-overs: register saves in io_read/io_write (about 2 % of
    the time), PHP/PLP done inline (about 2 %).
+2. Horizontal screen scrolling: fine x changes every frame, so the whole
+   part is drawn with the shifting line routine; moving lines sideways
+   does not work on bit planes, so look at drawing it faster.
 2. Vertical scrolling draws every line each frame: move the lines that
    are still on screen instead.
 3. Sprites behind the background, the 8-sprites-a-line limit, sound.

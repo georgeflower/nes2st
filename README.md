@@ -225,7 +225,9 @@ What the program does on the ST:
   runs slower than 50 frames a second, so does its music.
   `tools/st/apu.py` is the same thing in Python; the tests check the
   68000 code against it, YM register by register, every frame.
-- Not done yet: sprites behind the background, 8 sprites per line, the
+- Sprites behind the background (attribute bit 5) show only where the
+  background is colour 0, like the tracer's pictures.
+- Not done yet: the 8-sprites-a-line limit (all 64 are drawn), the
   left-column mask, CHR banking. Mappers 0, 1 (MMC1), 2 and 7.
 
 Keys: arrows, X or Control = A, Z, Space or Alternate = B, Tab = Select,
@@ -251,8 +253,10 @@ deep the 68000 stack is (it must not keep growing).
 
 Drawing only does what changed since the last frame: a background copy of
 the picture is kept, nametable and attribute writes mark the rows they
-touch, and only those rows are drawn again. A change of scroll, pattern
-table or mirroring draws everything again. A sprite whose four OAM bytes
+touch, and only those rows are drawn again. When the part above or below
+the scroll split moves only up or down, its lines are moved in the copy
+and only the lines that come into view are drawn; any other change of
+scroll, pattern table or mirroring draws that part again. A sprite whose four OAM bytes
 were also drawn on the same screen two frames ago stays as it is, unless
 something changes in the same 8-line band (another sprite going or
 coming, the background); the others are taken off by copying the
