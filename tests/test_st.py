@@ -35,7 +35,8 @@ SPRITES = [(40, 5, 0x00, 60), (80, 5, 0x41, 100), (20, 6, 0x82, 56), (150, 6, 0x
            (60, 6, 0xE1, 129), (100, 5, 0x22, 0)]
 
 
-def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False, sideways=False):
+def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False, sideways=False,
+                cycle=False):
     a = Asm(0xC000)
     L, op = a.label, a.op
     L("reset")
@@ -107,6 +108,15 @@ def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False, 
         op("ORA", "imm", 0xC0); op("STA", "abs", 0x2006)
         op("LDA", "zp", 0x11); op("STA", "abs", 0x2007)
         L("noattr")
+        if cycle:       # a sprite colour and a sprite pattern row change
+            op("LDA", "imm", 0x3F); op("STA", "abs", 0x2006)
+            op("LDA", "imm", 0x11); op("STA", "abs", 0x2006)
+            op("LDA", "zp", 0x11); op("LSR", "acc"); op("LSR", "acc"); op("AND", "imm", 0x2F)
+            op("STA", "abs", 0x2007)
+            op("LDA", "imm", 0x00); op("STA", "abs", 0x2006)
+            op("LDA", "zp", 0x11); op("AND", "imm", 7); op("ORA", "imm", 0x50)
+            op("STA", "abs", 0x2006)
+            op("LDA", "zp", 0x11); op("STA", "abs", 0x2007)
         op("INC", "abs", 0x0207); op("INC", "abs", 0x0207); op("INC", "abs", 0x0207)
         op("INC", "abs", 0x0208); op("INC", "abs", 0x0208)
         if sideways:    # 16 pixels every 4th frame, only sideways
@@ -198,8 +208,8 @@ class StTest(unittest.TestCase):
     def test_picture_split_from_top(self):
         self.check_picture(5, 9, top=0, split_x=40)
 
-    def check_moving(self, split_x=None, frames=40, tall=False, sideways=False):
-        rom = picture_rom(0, 5, split_x, moving=True, tall=tall, sideways=sideways)
+    def check_moving(self, split_x=None, frames=40, tall=False, sideways=False, cycle=False):
+        rom = picture_rom(0, 5, split_x, moving=True, tall=tall, sideways=sideways, cycle=cycle)
         top = 24
         prog = build_program(rom, trace_of(rom, 10), top=top, test=True)
         h = StHarness(prog)
@@ -243,6 +253,11 @@ class StTest(unittest.TestCase):
         """16-pixel steps sideways: lines moved by whole words, new columns
         drawn, a tile written somewhere every frame."""
         self.check_moving(frames=80, sideways=True)
+
+    def test_sprite_cache_follows_colours_and_patterns(self):
+        """A sprite colour and a sprite pattern row change every frame: the
+        sprite cache must not keep the old lines."""
+        self.check_moving(frames=40, cycle=True)
 
     def test_moving_sideways_back(self):
         self.check_moving(frames=80, sideways="back")

@@ -28,6 +28,7 @@ from tools.tracer.screen import NES_PALETTE
 
 SCREEN_BYTES = 32000
 STACK_SIZE = 8192
+SC_N = 32            # sprite cache: entries of 16 lines, colours and mask
 SPRITE_LIST = 4 + 64 * 28             # count + an entry per sprite
 
 KEYS = {  # NES button bit: ST scan codes
@@ -62,7 +63,8 @@ def bss_layout():
            ("rowdirty", 256, 4), ("linecopy", 400, 4), ("sp_lists", 3 * SPRITE_LIST, 4),
            ("plist0", 4, 4), ("plist1", 4, 4), ("clist", 4, 4), ("sp_pvar", 4, 4),
            ("sp_plist", 4, 4), ("sp_ent", 4, 4), ("cursig", 52, 4), ("sig0", 52, 4),
-           ("sig1", 52, 4), ("sp_marked", 4, 4), ("sp_hash", 256, 4), ("chr_gen", 2, 2), ("sp_global", 1, 1),
+           ("sig1", 52, 4), ("sp_marked", 4, 4), ("sp_hash", 256, 4), ("chr_gen", 2, 2), ("sp_global", 1, 1), ("sc_ok", 1, 1),
+           ("sc_key", 4 * SC_N, 4), ("sc_sig", 52, 4), ("sc_data", 128 * SC_N, 4),
            ("sp_chg", 1, 1), ("skipped", 1, 1), ("frame_t0", 4, 4),
            ("apu_reg", 24, 2), ("apu_len", 4, 2), ("env_start", 4, 2), ("env_div", 4, 2),
            ("env_decay", 4, 2), ("apu_per", 4, 2), ("sw_div", 2, 2), ("sw_rel", 2, 2),
@@ -1270,6 +1272,7 @@ hquant:
 ; ---------------------------------------------------------------------------
 TOP     equ {top}
 MAX_SKIP equ {self.max_skip}
+SC_N    equ {SC_N}
 PAR_LONGS equ 5
 SPE     equ 28
 
@@ -2690,62 +2693,71 @@ nearest:
                     "    lsl.w   #2,d5", "    move.l  0(a1,d5.w),d5", "    not.l   d5",
                     "    and.l   d5,d2", "    and.l   d5,d3"]
         for prio in (0, 1):
-            for pal0 in (0, 1):
-                for mode in (0, 1, 2):      # 0: on a byte, 1: shifted, 2: shifted into two bytes
-                    for hflip in (0, 1):
-                        n = len(table)
-                        table.append(f"    dc.l    .v{n}")
-                        v = [f".v{n}:", f".v{n}r:",
-                             "    moveq   #0,d5", "    move.b  (a4)+,d5",
-                             "    moveq   #0,d2", "    move.b  0(a0,d5.w),d2",
-                             "    moveq   #0,d3", "    move.b  8(a0,d5.w),d3"]
-                        if hflip:
-                            v += ["    addi.w  #1024,d2", "    move.b  0(a1,d2.w),d2",
-                                  "    andi.w  #$FF,d2", "    addi.w  #1024,d3",
-                                  "    move.b  0(a1,d3.w),d3", "    andi.w  #$FF,d3"]
-                        v += ["    move.w  d2,d4", "    or.w    d3,d4", f"    beq.w   .v{n}s"]
-                        if pal0:
-                            v += ["    moveq   #0,d6", "    move.b  d2,d6", "    lsl.w   #8,d6",
-                                  "    move.b  d3,d6"]
-                        else:
-                            v += ["    move.w  d2,d5", "    and.w   d3,d5", "    lsl.w   #2,d5",
-                                  "    move.l  0(a1,d5.w),d6", "    and.l   8(a6),d6",
-                                  "    move.w  d3,d5", "    not.w   d5", "    and.w   d2,d5",
-                                  "    lsl.w   #2,d5", "    move.l  0(a1,d5.w),d5",
-                                  "    and.l   0(a6),d5", "    or.l    d5,d6", "    not.w   d2",
-                                  "    and.w   d3,d2", "    lsl.w   #2,d2", "    move.l  0(a1,d2.w),d5",
-                                  "    and.l   4(a6),d5", "    or.l    d5,d6"]
-                        v += ["    lsl.w   #2,d4", "    move.l  0(a1,d4.w),d4"]
-                        if mode == 0:
-                            v += ["    move.l  d6,d2", "    move.l  d4,d3"]
-                        else:
-                            v += ["    move.l  d6,d2", "    lsr.l   d0,d2", "    and.l   12(a6),d2",
-                                  "    move.l  d4,d3", "    lsr.l   d0,d3", "    and.l   12(a6),d3"]
-                        if prio:
-                            v += bgcut("a2")
-                        v += ["    not.l   d3", "    movep.l 0(a2),d5", "    and.l   d3,d5",
-                              "    or.l    d2,d5", "    movep.l d5,0(a2)"]
-                        if mode == 2:
-                            v += ["    move.l  d6,d2", "    lsl.l   d1,d2", "    and.l   16(a6),d2",
-                                  "    move.l  d4,d3", "    lsl.l   d1,d3", "    and.l   16(a6),d3"]
-                            if prio:
-                                v += bgcut("a3")
-                            v += ["    not.l   d3", "    movep.l 0(a3),d5", "    and.l   d3,d5",
-                                  "    or.l    d2,d5", "    movep.l d5,0(a3)"]
-                        v += [f".v{n}s:", "    lea     160(a2),a2"]
-                        if mode == 2:
-                            v += ["    lea     160(a3),a3"]
-                        v += [f"    dbra    d7,.v{n}r", "    bra.w   .next"]
-                        variants += v
+            for mode in (0, 1, 2):      # 0: on a byte, 1: shifted, 2: shifted into two bytes
+                n = len(table)
+                table.append(f"    dc.l    .v{n}")
+                v = [f".v{n}:", f".v{n}r:",
+                     "    moveq   #0,d5", "    move.b  (a4)+,d5",
+                     "    move.l  4(a0,d5.w),d4", f"    beq.w   .v{n}s",
+                     "    move.l  0(a0,d5.w),d6"]
+                if mode == 0:
+                    v += ["    move.l  d6,d2", "    move.l  d4,d3"]
+                else:
+                    v += ["    move.l  d6,d2", "    lsr.l   d0,d2", "    and.l   12(a6),d2",
+                          "    move.l  d4,d3", "    lsr.l   d0,d3", "    and.l   12(a6),d3"]
+                if prio:
+                    v += bgcut("a2")
+                v += ["    not.l   d3", "    movep.l 0(a2),d5", "    and.l   d3,d5",
+                      "    or.l    d2,d5", "    movep.l d5,0(a2)"]
+                if mode == 2:
+                    v += ["    move.l  d6,d2", "    lsl.l   d1,d2", "    and.l   16(a6),d2",
+                          "    move.l  d4,d3", "    lsl.l   d1,d3", "    and.l   16(a6),d3"]
+                    if prio:
+                        v += bgcut("a3")
+                    v += ["    not.l   d3", "    movep.l 0(a3),d5", "    and.l   d3,d5",
+                          "    or.l    d2,d5", "    movep.l d5,0(a3)"]
+                v += [f".v{n}s:", "    lea     160(a2),a2"]
+                if mode == 2:
+                    v += ["    lea     160(a3),a3"]
+                v += [f"    dbra    d7,.v{n}r", "    bra.w   .next"]
+                variants += v
         return """
 ; ---------------------------------------------------------------------------
 ; sprites
 ; ---------------------------------------------------------------------------
-; Each sprite is drawn by one of 24 loops (palette 0 or another; on a byte,
-; shifted, or shifted across two bytes; flipped or not; in front of or
-; behind the background), and leaves one
-; rectangle in the spot list so the background can be put back.
+; Each sprite's lines come ready (flipped, in its colours, with a mask)
+; from the sprite cache (sc_get), and it is drawn by one of 6 loops (on a
+; byte, shifted, or shifted across two bytes; in front of or behind the
+; background). It leaves one rectangle in the spot list so the background
+; can be put back.
 draw_sprites:
+    lea     cursig,a0           ; colours or patterns changed: empty the cache
+    lea     sc_sig,a2
+    moveq   #12,d0
+    moveq   #0,d1
+.sig:
+    move.l  (a0)+,d2
+    cmp.l   (a2),d2
+    beq.s   .sig1
+    move.l  d2,(a2)
+    moveq   #1,d1
+.sig1:
+    addq.l  #4,a2
+    dbra    d0,.sig
+    tst.b   sc_ok
+    bne.s   .sig2
+    st      sc_ok
+    moveq   #1,d1
+.sig2:
+    tst.w   d1
+    beq.s   .cached
+    lea     sc_key,a0
+    moveq   #-1,d2
+    moveq   #SC_N-1,d0
+.inv:
+    move.l  d2,(a0)+
+    dbra    d0,.inv
+.cached:
     move.l  clist,a0            ; this frame's list, sprite 63 first
     move.w  (a0),sp_n
     lea     4-SPE(a0),a0
@@ -2811,9 +2823,8 @@ draw_sprites:
 .pt:
     lsl.w   #4,d2
     add.w   d2,d5
-    lea     chr,a0
-    adda.w  d5,a0
-    lea     rowtab,a4           ; row offsets: 8 or 16 high, flipped or not
+    bsr.w   sc_get              ; a0: its lines
+    lea     rowtab,a4           ; line offsets: 8 or 16 high, flipped or not
     moveq   #0,d5
     cmpi.w  #16,d6
     bne.s   .t8
@@ -2825,27 +2836,11 @@ draw_sprites:
 .nv:
     add.w   d1,d5
     adda.w  d5,a4
-    moveq   #0,d5               ; loop: hflip + 2 * mode + 6 * palette 0 + 12 * behind
-    btst    #6,d3
-    beq.s   .nh
-    moveq   #1,d5
-.nh:
+    moveq   #0,d5               ; loop: mode + 3 * behind
     btst    #5,d3
     beq.s   .front
-    addi.w  #12,d5
+    moveq   #3,d5
 .front:
-    andi.w  #3,d3
-    bne.s   .pq
-    addq.w  #6,d5
-    bra.s   .pdone
-.pq:
-    mulu    #12,d3
-    lea     spr_sel,a2
-    adda.w  d3,a2
-    move.l  (a2)+,0(a6)
-    move.l  (a2)+,4(a6)
-    move.l  (a2),8(a6)
-.pdone:
     move.w  d4,d0
     andi.w  #7,d0               ; shift
     moveq   #8,d1
@@ -2876,13 +2871,13 @@ draw_sprites:
     beq.s   .m0
     cmpi.w  #36,d4
     bcc.s   .m1
-    addq.w  #4,d5               ; mode 2
+    addq.w  #2,d5               ; mode 2
     cmp.w   20(a6),d2
     beq.s   .grp
     move.w  d2,22(a6)
     bra.s   .grp
 .m1:
-    addq.w  #2,d5               ; mode 1
+    addq.w  #1,d5               ; mode 1
 .m0:
 .grp:
     move.l  sp_line,d4
@@ -2910,11 +2905,101 @@ draw_sprites:
     subq.w  #1,sp_n
     bpl.w   .spr
     rts
-rowtab:                         ; pattern byte of each row: 8 / 8 flipped / 16 / 16 flipped
-    dc.b 0,1,2,3,4,5,6,7,0,0,0,0,0,0,0,0
-    dc.b 7,6,5,4,3,2,1,0,0,0,0,0,0,0,0,0
-    dc.b 0,1,2,3,4,5,6,7,16,17,18,19,20,21,22,23
-    dc.b 23,22,21,20,19,18,17,16,7,6,5,4,3,2,1,0
+rowtab:                         ; cache offset of each line: 8 / 8 flipped / 16 / 16 flipped
+    dc.b 0,8,16,24,32,40,48,56,0,0,0,0,0,0,0,0
+    dc.b 56,48,40,32,24,16,8,0,0,0,0,0,0,0,0,0
+    dc.b 0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120
+    dc.b 120,112,104,96,88,80,72,64,56,48,40,32,24,16,8,0
+
+; sc_get: a sprite's lines (colour planes, mask: 8 bytes a line), from the
+; cache or made now. d5 = pattern offset, d3 = attributes, d6 = height,
+; a1 = rep_tab -> a0. Keeps d1, d3, d4, d6, d7.
+sc_get:
+    movem.l d1/d4/d6/d7/a6,-(sp)
+    moveq   #$43,d2             ; palette, flip, height
+    and.b   d3,d2
+    cmpi.w  #16,d6
+    bne.s   .k8
+    ori.b   #$80,d2
+.k8:
+    move.w  d2,d0               ; which entry: a hash of all that
+    lsr.b   #3,d0
+    eor.b   d2,d0
+    move.w  d5,d1
+    lsr.w   #4,d1
+    move.w  d1,d4
+    lsr.w   #5,d4
+    eor.w   d4,d1
+    eor.w   d1,d0
+    add.w   d1,d1
+    eor.w   d1,d0
+    andi.w  #SC_N-1,d0
+    swap    d2
+    move.w  d5,d2               ; the key
+    lsl.w   #2,d0
+    lea     sc_key,a2
+    adda.w  d0,a2
+    lsl.w   #5,d0
+    lea     sc_data,a0
+    adda.w  d0,a0
+    cmp.l   (a2),d2
+    beq.w   .hit
+    move.l  d2,(a2)
+    swap    d2
+    lea     chr,a2
+    adda.w  d5,a2
+    moveq   #3,d0
+    and.b   d3,d0
+    mulu    #12,d0
+    lea     spr_sel,a5          ; colours 1-3: their planes
+    adda.w  d0,a5
+    lea     rev_tab,a6
+    move.l  a0,-(sp)
+    lsr.w   #3,d6
+    subq.w  #1,d6               ; tiles - 1
+.tile:
+    moveq   #7,d7
+.row:
+    moveq   #0,d4
+    move.b  (a2),d4             ; plane 0
+    moveq   #0,d1
+    move.b  8(a2),d1            ; plane 1
+    addq.l  #1,a2
+    btst    #6,d2
+    beq.s   .nf
+    move.b  0(a6,d4.w),d4
+    move.b  0(a6,d1.w),d1
+.nf:
+    move.w  d4,d0               ; colour 3
+    and.w   d1,d0
+    lsl.w   #2,d0
+    move.l  0(a1,d0.w),d5
+    and.l   8(a5),d5
+    move.w  d1,d0               ; colour 1
+    not.w   d0
+    and.w   d4,d0
+    lsl.w   #2,d0
+    move.l  0(a1,d0.w),d0
+    and.l   (a5),d0
+    or.l    d0,d5
+    move.w  d4,d0               ; colour 2
+    not.w   d0
+    and.w   d1,d0
+    lsl.w   #2,d0
+    move.l  0(a1,d0.w),d0
+    and.l   4(a5),d0
+    or.l    d0,d5
+    move.l  d5,(a0)+
+    or.w    d1,d4               ; mask
+    lsl.w   #2,d4
+    move.l  0(a1,d4.w),(a0)+
+    dbra    d7,.row
+    lea     8(a2),a2            ; the next tile (8 x 16)
+    dbra    d6,.tile
+    move.l  (sp)+,a0
+.hit:
+    movem.l (sp)+,d1/d4/d6/d7/a6
+    rts
 """
 
     # ------------------------------------------------------------------------

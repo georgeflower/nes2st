@@ -265,7 +265,10 @@ the same nametable place (every line keeps a key of what it shows). A sprite who
 were also drawn on the same screen two frames ago stays as it is, unless
 something changes in the same 8-line band (another sprite going or
 coming, the background); the others are taken off by copying the
-background back where they were, and drawn again.
+background back where they were, and drawn again. A sprite's lines,
+flipped and in its colours with a mask, are kept in a small cache (32
+sprites, 4 KB), so drawing one mostly just shifts and writes them; the
+cache is emptied when the colours or the pattern tables change.
 
 Options worth knowing:
 
