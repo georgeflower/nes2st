@@ -71,6 +71,10 @@ class Translator:
         self.mem_regions = {parse_loc(k): set(v)
                             for k, v in an.trace.get("mem_regions", {}).items()}
         self._preds()
+        # the game switches between stacks (tasks): every JSR and RTS goes
+        # through the NES stack, as on the 6502, and nothing is kept on the
+        # 68000 stack between them
+        self.task = getattr(an, "task_switch", False)
         self._polls()
         self._dispatch_set()
         self.rts_trick = {parse_loc(s) for s in an.trace.get("rts_jumps", {})}
@@ -253,6 +257,14 @@ class Translator:
                     nxt = self.fall_loc(ins)
                     if nxt in an.instrs:
                         d.add(nxt)
+        if self.task:   # where an RTS can go: after every JSR, and what RTSs were seen to
+            for l, ins in an.instrs.items():
+                if ins.mn == "JSR":
+                    nxt = self.fall_loc(ins)
+                    if nxt in an.instrs:
+                        d.add(nxt)
+            for ts in an.trace.get("rts_jumps", {}).values():
+                d |= {parse_loc(t) for t in ts if parse_loc(t) in an.instrs}
         self.jump_targets = set(d)
         self.dispatch = d - self.omit
 
@@ -844,7 +856,7 @@ class Translator:
     def emit_jump(self, ins):
         """JMP. Returns False (no fall-through)."""
         an = self.an
-        ret = self.jump_call(ins)
+        ret = None if self.task else self.jump_call(ins)
         if ret is not None:
             # a return address was pushed first: a call, then on from there
             self.emit_jump_as(ins, "jsr")
@@ -886,6 +898,18 @@ class Translator:
 
     def emit_jsr(self, ins):
         ts = self._targets(ins)
+        if self.task:
+            ret = (ins.loc[1] + 2) & 0xFFFF
+            self.o(f"move.b #{h8(ret >> 8)},0(a2,d6.w)")
+            self.o("subq.b #1,d6")
+            self.o(f"move.b #{h8(ret)},0(a2,d6.w)")
+            self.o("subq.b #1,d6")
+            if len(ts) == 1:
+                self.o(f"jmp {self.lbl(ts[0])}")
+            else:
+                self.o(f"move.w #{h16(ins.operand)},d7")
+                self.o("jmp dispatch")
+            return
         dropped = ins.loc in self.an.dropped
         cont = None
         if ins.loc in self.mixed_drop:
@@ -966,6 +990,9 @@ class Translator:
             if f"{(j[1] + 3) & 0xFFFF:04X}" in ex.get(j[0], {}):
                 self.mixed_drop.add(j)
         self.drop_pop = {}
+        if getattr(self, "task", False):
+            self.mixed_drop = set()
+            return
         for loc_s, events in an.trace.get("drop_sites", {}).items():
             loc = parse_loc(loc_s)
             counts = {sum(1 for x in ev.split(",") if parse_loc(x) in self.mixed_drop)
@@ -984,7 +1011,7 @@ class Translator:
         if rets is None:
             rets = self._rts_targets = {parse_loc(t) for ts in self.an.trace.get("rts_jumps", {}).values()
                                         for t in ts}
-        for k in range(0, 9):
+        for k in range(1, 9):       # (right after the JSR: a task switch, not data)
             c = (jsr.loc[0], (jsr.loc[1] + 3 + k) & 0xFFFF)
             if c in rets and c in self.an.instrs:
                 return c
@@ -1041,6 +1068,9 @@ class Translator:
 
     def emit_rts(self, ins):
         an = self.an
+        if self.task:
+            self.emit_pop_jump()
+            return
         ret = self.far_call(ins) if ins.loc in self.rts_trick else None
         if ret is not None:
             # call the pushed target; its RTS takes the pushed return address

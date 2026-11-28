@@ -597,3 +597,120 @@ class Mmc2Test(unittest.TestCase):
                 ok, n, lines, _ = compare_run(rom, trn, 12, lambda f: 0, log, bank_plan=plan)
                 self.assertTrue(ok, "\n".join(lines))
                 self.assertEqual(n, 12)
+
+
+def mmc3_rom():
+    """MMC3: the NMI maps different 8 KB banks at $8000 and $A000 every frame
+    and copies bytes from both; the background's 2 KB CHR banks change in
+    the scanline IRQ at line 100 (the split)."""
+    a = Asm(0xE000)
+    L, op = a.label, a.op
+    L("reset")
+    op("SEI"); op("CLD"); op("LDX", "imm", 0xFF); op("TXS")
+    op("LDA", "imm", 0); op("STA", "abs", 0x2000); op("STA", "abs", 0x2001)
+    for w in ("vw1", "vw2"):
+        L(w); op("BIT", "abs", 0x2002); op("BPL", "rel", w)
+    for r, v in ((0, 0), (1, 2), (2, 8), (3, 9), (4, 10), (5, 11)):
+        op("LDA", "imm", r); op("STA", "abs", 0x8000); op("LDA", "imm", v); op("STA", "abs", 0x8001)
+    op("LDA", "imm", 0); op("STA", "abs", 0xA000)          # vertical mirroring
+    op("LDA", "imm", 0x3F); op("STA", "abs", 0x2006); op("LDA", "imm", 0); op("STA", "abs", 0x2006)
+    op("LDX", "imm", 0)
+    L("pal"); op("LDA", "absx", "paldata"); op("STA", "abs", 0x2007); op("INX")
+    op("CPX", "imm", 32); op("BNE", "rel", "pal")
+    op("LDA", "imm", 0x20); op("STA", "abs", 0x2006); op("LDA", "imm", 0); op("STA", "abs", 0x2006)
+    op("LDA", "imm", 0); op("STA", "zp", 0x11)
+    L("row"); op("LDX", "imm", 0)
+    L("col"); op("TXA"); op("CLC"); op("ADC", "zp", 0x11); op("AND", "imm", 3)
+    op("CLC"); op("ADC", "imm", 1); op("STA", "abs", 0x2007)
+    op("INX"); op("CPX", "imm", 32); op("BNE", "rel", "col")
+    op("INC", "zp", 0x11); op("LDA", "zp", 0x11); op("CMP", "imm", 30); op("BNE", "rel", "row")
+    op("LDX", "imm", 64)
+    L("attr"); op("LDA", "imm", 0xE4); op("STA", "abs", 0x2007); op("DEX"); op("BNE", "rel", "attr")
+    op("LDX", "imm", 0); op("LDA", "imm", 0xFF)
+    L("oamclr"); op("STA", "absx", 0x0200); op("INX"); op("BNE", "rel", "oamclr")
+    op("LDX", "imm", 0)
+    L("oamset"); op("LDA", "absx", "sprdata"); op("STA", "absx", 0x0200); op("INX")
+    op("CPX", "imm", 4 * 3); op("BNE", "rel", "oamset")
+    op("LDA", "imm", 0); op("STA", "abs", 0x2005); op("STA", "abs", 0x2005)
+    op("LDA", "imm", 0x88); op("STA", "abs", 0x2000)     # NMI, sprites at $1000
+    op("LDA", "imm", 0x1E); op("STA", "abs", 0x2001)
+    op("CLI")
+    L("idle"); op("JMP", "abs", "idle")
+    L("nmi")
+    op("PHA"); op("TXA"); op("PHA")
+    op("LDA", "imm", 2); op("STA", "abs", 0x4014)
+    op("LDA", "imm", 0); op("STA", "abs", 0x8000); op("STA", "abs", 0x8001)   # BG: R0 = 0
+    op("LDA", "imm", 1); op("STA", "abs", 0x8000); op("LDA", "imm", 2); op("STA", "abs", 0x8001)
+    op("INC", "zp", 0x10)
+    op("LDA", "imm", 6); op("STA", "abs", 0x8000); op("LDA", "zp", 0x10); op("AND", "imm", 3)
+    op("STA", "abs", 0x8001)
+    op("LDA", "imm", 7); op("STA", "abs", 0x8000); op("LDA", "zp", 0x10); op("AND", "imm", 1)
+    op("CLC"); op("ADC", "imm", 4); op("STA", "abs", 0x8001)
+    op("LDX", "zp", 0x10); op("LDA", "absx", 0x8000); op("STA", "absx", 0x0300)
+    op("LDA", "absx", 0xA100); op("STA", "absx", 0x0400)
+    op("LDA", "imm", 100); op("STA", "abs", 0xC000); op("STA", "abs", 0xC001)
+    op("STA", "abs", 0xE001)
+    op("LDA", "imm", 0); op("STA", "abs", 0x2005); op("STA", "abs", 0x2005)
+    op("PLA"); op("TAX"); op("PLA")
+    op("RTI")
+    L("irq")
+    op("PHA")
+    op("LDA", "imm", 0); op("STA", "abs", 0x8000); op("LDA", "imm", 4); op("STA", "abs", 0x8001)
+    op("STA", "abs", 0xE000)                               # off and acknowledged
+    op("LDA", "imm", 1); op("STA", "abs", 0x8000); op("LDA", "imm", 6); op("STA", "abs", 0x8001)
+    op("INC", "zp", 0x12)
+    op("PLA")
+    op("RTI")
+    L("paldata"); a.byte(*PALETTE)
+    L("sprdata"); a.byte(40, 1, 0x00, 60, 150, 2, 0x01, 100, 180, 3, 0x02, 200)
+    code = bytearray(a.assemble())
+    code += bytes(0x2000 - len(code))
+    lab = a.labels
+    code[0x1FFA:0x2000] = bytes([lab["nmi"] & 0xFF, lab["nmi"] >> 8, lab["reset"] & 0xFF,
+                                 lab["reset"] >> 8, lab["irq"] & 0xFF, lab["irq"] >> 8])
+    banks8 = [bytes(((i * (b + 3) + b * 77) ^ (i >> 7)) & 0xFF for i in range(0x2000))
+              for b in range(7)] + [bytes(code)]
+    prg = [banks8[i] + banks8[i + 1] for i in range(0, 8, 2)]
+    chr_ = bytearray()
+    for k in range(16):                 # 1 KB pages: tiles 1-4 differ from page to page
+        page = bytearray(0x400)
+        for t in range(1, 5):
+            for r in range(8):
+                page[t * 16 + r] = (t * 37 + k * 91 + r * 13) & 0xFF
+                page[t * 16 + 8 + r] = (t * 59 + k * 17 + r * 7) & 0xFF
+        chr_ += page
+    rom = bytearray(ines(prg, mapper=4))
+    rom[5] = len(chr_) // 0x2000
+    return bytes(rom + chr_)
+
+
+class Mmc3Test(unittest.TestCase):
+    def test_picture(self):
+        rom = mmc3_rom()
+        for kw in ({}, {"chr_plan": {"cold": list(range(16)), "slots": 16},
+                        "bank_plan": {"cold": [0, 1, 2, 3, 4, 5], "slots": 2}}):
+            with self.subTest(kw=list(kw)):
+                h = StHarness(build_program(rom, trace_of(rom, 10), test=True, **kw))
+                h.run_frames(6)
+                got = h.rgb()
+                want = expected_picture(rom, 6, 24)
+                bad = [i for i in range(len(got)) if got[i] != want[i]]
+                if bad:
+                    path = os.path.join(tempfile.gettempdir(), "st_mmc3.png")
+                    h.save_png(path)
+                    i = bad[0]
+                    self.fail(f"{len(bad)} pixels differ, first at x={i % 320} y={i // 320}: "
+                              f"${got[i]:03X} not ${want[i]:03X} (picture in {path})")
+
+    def test_ram(self):
+        from tools.st.build import translate
+        from tools.st.compare import compare_run
+        from tools.progress import Log
+        rom = mmc3_rom()
+        log = Log(quiet=True)
+        trn = translate(rom, trace_of(rom, 8), log)
+        for plan in (None, {"cold": [0, 1, 2, 3, 4, 5], "slots": 2}):
+            with self.subTest(plan=plan):
+                ok, n, lines, _ = compare_run(rom, trn, 12, lambda f: 0, log, bank_plan=plan)
+                self.assertTrue(ok, "\n".join(lines))
+                self.assertEqual(n, 12)

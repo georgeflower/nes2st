@@ -61,9 +61,9 @@ def entries_of(tr, src):
 
 
 def uses_wram(an):
-    """Could the game touch $6000-$7FFF? Not when the board has no RAM there
-    (MMC2) and no instruction or trace points at it."""
-    if an.cart.mapper != 9:
+    """Could the game touch $6000-$7FFF? Not when the cartridge has no
+    battery and no instruction (run or found) or trace points at it."""
+    if an.cart.battery:
         return True
     from tools.tracer.cpu6502 import ABS, ABSX, ABSY
     for ins in an.instrs.values():
@@ -103,7 +103,7 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
     region = region or (trace or {}).get("region") or "pal"
     nes = NES(rom)
     cart = nes.cart
-    if cart.mapper not in (0, 1, 2, 3, 7, 9):
+    if cart.mapper not in (0, 1, 2, 3, 4, 7, 9):
         raise BuildError(f"mapper {cart.mapper} is not supported by the ST runtime")
     if cart.four_screen:
         raise BuildError("four-screen nametables are not supported")
@@ -119,13 +119,19 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
         bank_plan = dict(bank_plan, packed=packed_banks(cart, bank_plan["cold"], an.U))
     if chr_plan is not None and "packed" not in chr_plan:
         from .lz import pack
-        chr_plan = dict(chr_plan, packed={b: pack(bytes(cart.chr[b * 0x1000:(b + 1) * 0x1000]))
+        cu = chr_unit(cart.mapper)
+        chr_plan = dict(chr_plan, packed={b: pack(bytes(cart.chr[b * cu:(b + 1) * cu]))
                                           for b in chr_plan["cold"]})
     prog = _assemble(cart, nes, tr, entries, game_src, kw, bank_plan, log, chr_plan)
     need = prog.info["memory"]
     plan = bank_plan
     if bank_plan is None and mem_limit and not test and need > mem_limit * 1024:
-        plan = choose_bank_plan(an, cart, need, mem_limit * 1024, bank_slots, log)
+        # (packing CHR afterwards saves some more: leave the PRG banks that)
+        chr_more = 0
+        if chr_plan is None and cart.mapper in (4, 9) and not cart.chr_ram:
+            full = choose_chr_plan(an, cart, need, 0, log)
+            chr_more = full["saved"] if full else 0
+        plan = choose_bank_plan(an, cart, need, mem_limit * 1024 + chr_more, bank_slots, log)
         if plan:
             prog = _assemble(cart, nes, tr, entries, game_src, kw, plan, log, chr_plan)
             log.info(f"Memory: {need // 1024} KB with every bank as it is; "
@@ -135,13 +141,13 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
         else:
             plan = None
     if chr_plan is None and mem_limit and not test and prog.info["memory"] > mem_limit * 1024 \
-            and cart.mapper == 9 and not cart.chr_ram:
+            and cart.mapper in (4, 9) and not cart.chr_ram:
         before = prog.info["memory"]
         cplan = choose_chr_plan(an, cart, before, mem_limit * 1024, log)
         if cplan:
             prog = _assemble(cart, nes, tr, entries, game_src, kw, plan, log, cplan)
             log.info(f"Memory: {before // 1024} KB; {prog.info['memory'] // 1024} KB with "
-                     f"{len(cplan['cold'])} of the 4 KB CHR banks packed "
+                     f"{len(cplan['cold'])} of the {chr_unit(cart.mapper) // 1024} KB CHR banks packed "
                      f"({cplan['slots']} unpacked at a time)")
             prog.info["chr_packed"] = cplan["cold"]
     if mem_limit and not test and prog.info["memory"] > mem_limit * 1024:
@@ -150,31 +156,40 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
     return prog
 
 
-def choose_chr_plan(an, cart, need, limit, log, nslots=4):
-    """CHR ROM switched in 4 KB banks (MMC2): keep the banks the traces saw
-    least packed, unpacked into one of `nslots` slots when a register picks
-    them. Banks on show in more than a quarter of the frames stay as they
-    are."""
+def chr_unit(mapper):
+    """The CHR bank size the ST program keeps CHR ROM in."""
+    return 0x400 if mapper == 4 else 0x1000
+
+
+def choose_chr_plan(an, cart, need, limit, log):
+    """CHR ROM the mapper switches (MMC2: 4 KB, MMC3: 1 KB banks): keep the
+    banks the traces saw least packed, unpacked into a slot when the
+    registers pick them (MMC2: 4 slots, enough for its 4 registers; MMC3:
+    16, for the banks above and below its split). Banks on show in more
+    than a quarter of the frames stay as they are."""
     from .lz import pack
-    nchr = len(cart.chr) // 0x1000
+    cu = chr_unit(cart.mapper)
+    nslots = 16 if cart.mapper == 4 else 4
+    nchr = len(cart.chr) // cu
+    k1 = cu // 0x400
     pages = {int(k): v for k, v in (an.trace.get("chr_frames") or {}).items()}
-    use = {b: max(pages.get(b * 4 + k, 0) for k in range(4)) for b in range(nchr)}
+    use = {b: max(pages.get(b * k1 + k, 0) for k in range(k1)) for b in range(nchr)}
     frames = an.trace.get("frames") or 1
     cands = sorted((b for b in range(nchr) if use[b] * 4 <= frames), key=lambda b: (use[b], b))
-    size = need + nslots * 0x1000
+    size = need + nslots * cu
     cold, packed = [], {}
     for b in cands:
         if size <= limit:
             break
-        data = pack(bytes(cart.chr[b * 0x1000:(b + 1) * 0x1000]))
-        if len(data) > 0xE00:
+        data = pack(bytes(cart.chr[b * cu:(b + 1) * cu]))
+        if len(data) > cu * 7 // 8:
             continue                    # hardly packs: not worth it
         packed[b] = data
-        size -= 0x1000 - ((len(data) + 1) & ~1)
+        size -= cu - ((len(data) + 1) & ~1)
         cold.append(b)
     if size >= need:
         return None
-    return {"cold": sorted(cold), "slots": nslots, "packed": packed}
+    return {"cold": sorted(cold), "slots": nslots, "packed": packed, "saved": need - size}
 
 
 def packed_banks(cart, banks, U=0x4000):
@@ -185,11 +200,35 @@ def packed_banks(cart, banks, U=0x4000):
     return out
 
 
+def unpacks(seq, cold, nslots):
+    """How many times the banks in `cold` would be unpacked over the traced
+    frames (`seq`: [frames, "b,b,.."] from the tracer), with `nslots`
+    slots, the one used longest ago going first."""
+    slots = []                      # most recent last
+    n = 0
+    for count, key in seq:
+        banks = [int(x) for x in key.split(",") if x] if key else []
+        for rep in range(min(count, 2)):    # (a repeat changes nothing after the first)
+            for b in banks:
+                if b not in cold:
+                    continue
+                if b in slots:
+                    slots.remove(b)
+                else:
+                    n += 1
+                    if len(slots) >= nslots:
+                        slots.pop(0)
+                slots.append(b)
+    return n
+
+
 def choose_bank_plan(an, cart, need, limit, slots, log):
-    """Which banks to keep packed so the program fits in `limit` bytes: the
-    ones the traces saw mapped in the fewest frames first. More unpack slots
-    cost memory but keep more packed banks unpacked at once; the choice with
-    the fewest frames spent in packed banks wins."""
+    """Which banks to keep packed so the program fits in `limit` bytes. With
+    the tracer's frame-by-frame bank use (bank_seq) the banks are chosen one
+    at a time, each time the one that adds the fewest unpacks over the traced
+    frames; without it, the ones the traces saw mapped in the fewest frames
+    first. More unpack slots cost memory but keep more packed banks unpacked
+    at once; the choice with the fewest unpacks wins."""
     U = an.U
     nbanks = len(cart.prg) // U
     if cart.mapper not in (1, 2, 4, 9) or nbanks <= 2:
@@ -197,6 +236,7 @@ def choose_bank_plan(an, cart, need, limit, slots, log):
                  f"MMC1, UxROM, MMC2 and MMC3 games")
         return None
     use = {int(k[1:]): v for k, v in (an.trace.get("bank_frames") or {}).items()}
+    seq = an.trace.get("bank_seq")
     fixed = {b for b in an.fixed.values() if b is not None}
     # a bank the game maps in more than a quarter of the traced frames would
     # be unpacked again and again: those stay as they are, limit or not
@@ -209,21 +249,34 @@ def choose_bank_plan(an, cart, need, limit, slots, log):
                  "version of the tracer); packing banks in number order")
     log.info(f"The program needs {need // 1024} KB, over the limit: packing ROM banks")
     packed = {}
+
+    def saved(b):
+        if b not in packed:
+            packed.update(packed_banks(cart, [b], U))
+        return U - ((len(packed[b]) + 1) & ~1)
+
     best = None
-    for nslots in ([slots] if slots else [1, 2, 3]):
+    least = 2 if len(an.switched) > 1 else 1     # (two windows can show two packed banks)
+    for nslots in ([max(slots, least)] if slots else range(least, 4)):
         size = need + nslots * U
         cold = []
-        for b in cands:
-            if size <= limit:
-                break
-            if b not in packed:
-                packed.update(packed_banks(cart, [b], U))
-            size -= U - ((len(packed[b]) + 1) & ~1)
+        left = list(cands)
+        while left and size > limit:
+            if seq:     # the bank that adds the fewest unpacks
+                b = min(left, key=lambda b: (unpacks(seq, set(cold) | {b}, nslots),
+                                             -saved(b), b))
+            else:
+                b = left[0]
+            left.remove(b)
+            size -= saved(b)
             cold.append(b)
-        # the fewer frames the packed banks were used in, the fewer unpacks
-        cost = (size > limit, sum(use.get(b, 0) for b in cold), nslots)
+        cost_unp = unpacks(seq, set(cold), nslots) if seq else sum(use.get(b, 0) for b in cold)
+        cost = (size > limit, cost_unp, nslots)
         if best is None or cost < best[0]:
             best = (cost, {"cold": cold, "slots": nslots, "packed": {b: packed[b] for b in cold}})
+    if seq:
+        log.info(f"Packed banks would be unpacked {best[0][1]} times over the "
+                 f"{sum(c for c, _ in seq)} traced frames")
     return best[1]
 
 
@@ -232,18 +285,19 @@ def _assemble(cart, nes, tr, entries, game_src, kw, plan, log, chr_plan=None):
     nbanks = len(cart.prg) // U
     st = StSource(cart.mapper, nes.mapper, cart.chr_ram, nbanks, tr.fixed, entries,
                   bank_plan=plan, **kw)
-    nchr = len(cart.chr) // 0x1000
-    st.chr_banks = nchr
+    cu = chr_unit(cart.mapper)
+    st.chr_banks = len(cart.chr) // 0x1000
+    st.chr_units = len(cart.chr) // cu
     st.chr_plan = chr_plan
     src = st.source() + "\n" + game_src
     chr_blobs = []
-    if st.chr_banked:                   # 4 KB banks, some maybe packed
-        for b in range(nchr):
+    if st.chr_banked:                   # 4 KB (MMC2) or 1 KB (MMC3) banks, some maybe packed
+        for b in range(st.chr_units):
             if chr_plan and b in chr_plan["cold"]:
                 data = chr_plan["packed"][b]
                 chr_blobs.append(data + bytes(len(data) & 1))
             else:
-                chr_blobs.append(bytes(cart.chr[b * 0x1000:(b + 1) * 0x1000]))
+                chr_blobs.append(bytes(cart.chr[b * cu:(b + 1) * cu]))
         chr_rom = b"".join(chr_blobs)
     else:
         chr_rom = b"" if cart.chr_ram else bytes(cart.chr[:0x2000])
@@ -272,7 +326,8 @@ def _assemble(cart, nes, tr, entries, game_src, kw, plan, log, chr_plan=None):
         text_len = code_len + len(prg) + len(chr_rom)
         bss, bss_len = bss_symbols(base + text_len, screens, nslots, U,
                                    chr_buf=not st.chr_banked, wram=kw["wram"],
-                                   chr_slots=chr_plan["slots"] if chr_plan else 0)
+                                   chr_slots=(chr_plan["slots"] if chr_plan else 0)
+                                   * chr_unit(cart.mapper) // 0x1000)
         syms.update(bss)
         syms["bss_len"] = bss_len
         return syms, text_len, bss_len

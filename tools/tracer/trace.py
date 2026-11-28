@@ -40,6 +40,7 @@ class Tracer:
         self.rts_jumps = defaultdict(set)         # RTS site -> targets (not a matching JSR return)
         self.rts_returns = set()                  # RTS sites seen making a matching JSR return
         self.dropped_returns = defaultdict(int)   # JSR site whose return address was discarded
+        self.txs_dropped = defaultdict(int)       # JSR site whose frame a TXS left behind
         self.drop_sites = defaultdict(set)        # instruction -> JSR sites whose frames it dropped (together)
         self.rti_jumps = defaultdict(set)         # RTI that does not return to the interrupted code
         self.interrupts = defaultdict(set)        # "nmi"/"irq" -> handler locations
@@ -53,6 +54,10 @@ class Tracer:
         self.mapped = defaultdict(set)            # JSR/JMP site outside $8000-$BFFF -> banks at $8000
         self.bank_frames = defaultdict(int)       # bank at $8000 -> frames it was run or read in
         self.chr_frames = defaultdict(int)        # 1 KB CHR ROM page -> frames it could be on show
+        self.bank_seq = []                        # [frames, "b,b,.."]: the banks each frame mapped, in order
+        self._seq_frame = -1
+        self._seq_cur = []
+        self._mapped_now = {}
         self._chr_frame = -1
         self._bank_frame = {}
         self.nmi_loops = defaultdict(int)         # back branch/JMP -> NMIs that came in while it went round
@@ -158,6 +163,8 @@ class Tracer:
             if ent[3] == "jsr" and mn != "TXS":
                 self.dropped_returns[ent[2]] += 1
                 gone.append(ent[2])
+            elif ent[3] == "jsr":
+                self.txs_dropped[ent[2]] += 1
         if gone:
             ds = self.drop_sites[site]
             if len(ds) < 8:
@@ -189,6 +196,14 @@ class Tracer:
             self._loops[site] = ok
         return ok
 
+    def _seq_end(self):
+        key = ",".join(map(str, self._seq_cur))
+        self._seq_cur = []
+        if self.bank_seq and self.bank_seq[-1][1] == key:
+            self.bank_seq[-1][0] += 1
+        else:
+            self.bank_seq.append([1, key])
+
     def _note_ram_code(self, site, pc, opcode, mode):
         bus = self.nes.bus
         mem, base = (bus.ram, 0) if pc < 0x2000 else (bus.wram, 0x6000)
@@ -209,6 +224,17 @@ class Tracer:
         self._shadow.append((self.nes.cpu.sp, from_pc, self.loc(from_pc), kind))
 
     def _on_bank_write(self, addr, value, changed):
+        if changed:     # the banks mapped, frame by frame (packed banks unpack then)
+            m = self.nes.mapper
+            fr = self.nes.frame
+            if fr != self._seq_frame:
+                self._seq_end()
+                self._seq_frame = fr
+            for w in (0x8000, 0xA000) if m.bank_size == 0x2000 else (0x8000,):
+                b = m.switched_bank(w)
+                if b is not None and b != self._mapped_now.get(w):
+                    self._mapped_now[w] = b
+                    self._seq_cur.append(b)
         vals = self.bank_writes[self._current_site()]
         if len(vals) < MAX_VALUES:
             vals.add(f"{addr:04X}={value:02X}")
@@ -244,6 +270,7 @@ class Tracer:
             "rts_returns": sorted(self.rts_returns),
             "rti_jumps": sets(self.rti_jumps),
             "dropped_returns": dict(sorted(self.dropped_returns.items())),
+            "txs_dropped": dict(sorted(self.txs_dropped.items())),
             "drop_sites": sets(self.drop_sites),
             "interrupts": sets(self.interrupts),
             "stack_sites": sets(self.stack_sites),
@@ -255,6 +282,8 @@ class Tracer:
             "mapped": {k: [f"b{b}" for b in sorted(v)] for k, v in sorted(self.mapped.items())},
             "bank_frames": {f"b{b}": n for b, n in sorted(self.bank_frames.items())},
             "chr_frames": {str(b): n for b, n in sorted(self.chr_frames.items())},
+            "bank_seq": self.bank_seq + ([[1, ",".join(map(str, self._seq_cur))]]
+                                         if self._seq_cur else []),
             "nmi_loops": dict(sorted(self.nmi_loops.items())),
             "illegal": self.illegal,
         }
@@ -278,7 +307,8 @@ def merge(a, b):
         for k, v in b.get(key, {}).items():
             m.setdefault(k, set()).update(v)
         out[key] = {k: sorted(v) for k, v in sorted(m.items())}
-    for key in ("dropped_returns", "bank_frames", "nmi_loops", "chr_frames"):
+    out["bank_seq"] = a.get("bank_seq", []) + b.get("bank_seq", [])
+    for key in ("dropped_returns", "bank_frames", "nmi_loops", "chr_frames", "txs_dropped"):
         m = dict(a.get(key, {}))
         for k, v in b.get(key, {}).items():
             m[k] = m.get(k, 0) + v

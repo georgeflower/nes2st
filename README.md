@@ -49,8 +49,16 @@ A fourth, Punch-Out!! (USA, NTSC, MMC2: 8 KB PRG banks, 4 KB CHR ROM banks
 picked by latches that the PPU flips when it fetches tile $FD or $FE),
 builds with nothing written for it: title, the opponent screens and the
 first fight match the tracer's pictures; 399 KB once loaded (rarely used
-PRG and CHR banks packed); about 30 frames a second in a fight in Hatari
+PRG and CHR banks packed); 22-30 frames a second in a fight in Hatari
 (512 KB).
+
+A fifth, Little Nemo: The Dream Master (Europe, PAL, MMC3: two switched
+8 KB PRG windows, 1 and 2 KB CHR ROM banks, a scanline IRQ for the status
+bar, and a task scheduler that keeps a stack per task), builds with nothing
+written for it: title, the dream intro and the first level with its status
+bar and dialogue match the tracer's pictures; 399 KB once loaded; 37-45
+frames a second in Hatari (512 KB). Use `--top 32` to see all of its
+status bar.
 
 ## Tracer
 
@@ -266,10 +274,14 @@ What the program does on the ST:
   (`bank_frames`); trace again with this version for that.
   (Traces made before `nmi_loops` and `rts_returns` were added still
   work, but games like Kid Icarus need new ones.) A bank the game maps in
-  more than a quarter of the traced frames is never packed. CHR ROM that
-  MMC2 switches in 4 KB banks is packed the same way when the program is
-  still too big (the tracer's `chr_frames`), with 4 slots. A board with no
-  RAM at $6000 (MMC2) gets none.
+  more than a quarter of the traced frames is never packed. With the
+  tracer's `bank_seq` (the banks every frame maps, in order) the banks are
+  picked one at a time, each time the one that adds the fewest unpacks
+  over the traced frames, and the number of slots likewise. CHR ROM that
+  MMC2 (4 KB banks, 4 slots) or MMC3 (1 KB, 16 slots) switches is packed
+  the same way when the program is still too big (the tracer's
+  `chr_frames`). A cartridge with no battery and no code touching
+  $6000-$7FFF gets no RAM there.
 - Low resolution, the 256 NES pixels in the middle, NES lines 24 to 223
   (`--top` moves that window; the ST shows 200 of the 240 lines).
 - Colours: background palette p, colour c is ST colour p*4+c, so the bit
@@ -289,13 +301,22 @@ What the program does on the ST:
   68000 code against it, YM register by register, every frame.
 - Sprites behind the background (attribute bit 5) show only where the
   background is colour 0, like the tracer's pictures.
-- CHR ROM banks (MMC2): the background and sprites are drawn straight from
-  the CHR ROM through the banks in effect. The latches are worked out once a
+- MMC3: the second switched window ($A000) is read through a pointer, the
+  scanline IRQ runs right after the NMI (the split is at the line the latch
+  says, counted from the pre-render line; its scroll writes go below the
+  split, and the CHR banks the IRQ handlers leave are used there).
+- Games that switch between stacks (a task scheduler: TXS to another
+  task's stack, then RTS): when the traces show it, every JSR and RTS goes
+  through the NES stack as on the 6502, and nothing is kept on the 68000
+  stack (the interpreter does the same).
+- CHR ROM banks (MMC2, MMC3): the background and sprites are drawn straight
+  from the CHR ROM through the banks in effect. The latches are worked out once a
   frame for every line (`lat_pass`: tiles $FD/$FE in the nametable rows on
   show, and sprites with those tiles); a tile row uses the latch it starts
   with, and a $FD/$FE tile switches the tiles after it.
 - Not done yet: the 8-sprites-a-line limit (all 64 are drawn), the
-  left-column mask. Mappers 0, 1 (MMC1), 2, 7 and 9 (MMC2).
+  left-column mask, MMC3's PRG mode with $C000 switched. Mappers 0, 1
+  (MMC1), 2, 4 (MMC3), 7 and 9 (MMC2).
 
 Keys: arrows, X or Control = A, Z, Space or Alternate = B, Tab = Select,
 Return = Start, Esc = quit. A joystick in port 1 works too (fire = A).

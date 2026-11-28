@@ -270,6 +270,15 @@ class Analysis:
             self.entries[loc].add(why)
 
         dropped = {parse_loc(s) for s in tr.get("dropped_returns", {})}
+        # a task switch: the JSR's frame is left on a stack the game leaves
+        # (TXS), and an RTS on that stack later goes back after the JSR
+        resumed = {t for ts in tr.get("rts_jumps", {}).values() for t in ts}
+        self.task_switch = False
+        for s, n in tr.get("txs_dropped", {}).items():
+            site = parse_loc(s)
+            if f"{site[0]}:{(site[1] + 3) & 0xFFFF:04X}" in resumed:
+                dropped.add(site)
+                self.task_switch = True
         self.dropped = dropped
         # routines that throw their caller's return address away (jump-table
         # helpers): every call to them does, also the calls no trace ran
@@ -1031,7 +1040,9 @@ class Analysis:
                     continue
                 if ins.mn == "BIT" and m in ("BVC", "BVS"):
                     kind = "sprite0"
-                elif m in ("BPL", "BMI") and mask in (None, 0x80):
+                elif m == "BMI" or (m == "BNE" and mask == 0x80):
+                    continue    # waits for the flag to go: reading it clears it
+                elif m == "BPL" and mask in (None, 0x80):
                     kind = "vblank"
                 elif m in ("BEQ", "BNE") and mask == 0x40:
                     kind = "sprite0"

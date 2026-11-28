@@ -537,14 +537,60 @@ Fourth game: Punch-Out!! (USA, NTSC, MMC2, 128 KB PRG + 128 KB CHR ROM).
   6502 with 8 KB banks switched every NMI).
 - Results: title, opponent screens, the Glass Joe fight match the tracer's
   pictures (an animation frame or two out); Hatari 512 KB: 55 frames a
-  second on the menus, about 30 in the fight (sprites are most of the time).
+  second on the menus, 22-30 in the fight (sprites are most of the time).
 
 - Writes to $4011 (the DMC's DAC) are left out of the translation: samples
   are not played, and Punch-Out!!'s speech loop at the start took four
   times as long as on the NES with them going through io_write.
 
-Next: MMC3 (Little Nemo, mapper 4: two switched 8 KB windows, 1-2 KB CHR
-banks, the scanline IRQ for its status bar).
+Fifth game: Little Nemo: The Dream Master (Europe, PAL, MMC3, 128 KB PRG +
+128 KB CHR ROM).
+
+- Analyzer: MMC3 windows $8000 and $A000 switched (BankFlow off with two
+  switched windows; the traces and run-time dispatch do it). A $2002 loop
+  that waits for the vblank flag to go (BMI back) is not a vblank wait:
+  reading the flag clears it.
+- Runtime: MMC3 mapper writes (bank select, R0-R7, mirroring, IRQ latch,
+  reload, on/off). set_bank2 for $A000 (bank2_ptr, VAR_BANK2 in VARS+16,
+  also in the dispatch cache key). With packed banks both windows share
+  the slots (`bank_get`; a slot a window shows is never taken; two slots
+  at least). The start-up code set a6 only after the banks and left d6
+  with high bits set (S in d6.w as an index went 8 KB off): fixed.
+- CHR (MMC3): chr_pages3 makes the eight 1 KB page pointers from R0-R5 and
+  bit 7 of the bank select; chr_top after the NMI, chr_bot after the
+  IRQs; cur_pg for the part being drawn; line keys say which; sprites
+  whose top line is below the split take chr_bot. Any change to either
+  set draws everything again. 1 KB pages packed with 16 slots
+  (`chr_get3`, LRU by frame, chr_sl for the slot of a page).
+- IRQ: after the NMI, while the IRQ is on with a latch, up to three IRQs
+  run (first at the latch's line, then +latch+1); the first makes the
+  split. Little Nemo: IRQ at 190 (status bar scroll and CHR), 198 (more
+  CHR).
+- Tasks: Little Nemo runs its game as tasks with their own stacks in page
+  1: JSR yield keeps S (TSX) and jumps to the scheduler, which resumes a
+  task with TXS + RTS. The tracer now keeps the JSR frames a TXS leaves
+  (`txs_dropped`); a JSR whose frame a TXS left and whose return address
+  an RTS later jumps to is a task switch. Then every JSR/RTS goes through
+  the NES stack (translator `task` mode, the interpreter too), all JSR
+  continuations are dispatch targets, and the stack tricks are not
+  needed. inline_return no longer takes the address right after the JSR.
+  Test: `test_tasks_with_their_own_stacks`.
+- Tracer: `bank_seq`, the banks every frame maps (mapper writes that
+  change a switched window), for `unpacks()`, which the bank plan uses to
+  pick banks and slots (packing both of the banks Little Nemo maps every
+  frame at $A000 with two slots would have unpacked 1700 times).
+- Memory: 415 KB as it is; PRG banks 1-6, 8, 9, 11 packed with 2 slots
+  (5 unpacks over the trace), 96 CHR pages packed: 399 KB.
+- Tests: Mmc3Test (picture with the IRQ split changing CHR banks, plain
+  and everything packed; RAM with both windows switched every NMI).
+- Results: title, intro, the first level and its dialogue match the
+  tracer's pictures apart from sprite colours (the nearest of the ST's 16)
+  and sprites at the split line; Hatari 512 KB: 46 frames a second on the
+  title, 37 in the level (PAL, 50).
+
+Next: speed (sprites are a third of the time in Punch-Out!!'s fights: a
+bigger sprite cache), more traces of all five games (other levels and
+opponents), MMC3's other PRG mode.
 
 1. Done, small left-overs: io_read/io_write save only the registers each
    path uses (PPU writes: two instead of four; $2007 first in the

@@ -34,6 +34,7 @@ class Cartridge:
             pass
         self.vertical_mirroring = bool(h[6] & 1)
         self.four_screen = bool(h[6] & 8)
+        self.battery = bool(h[6] & 2)
         off = 16 + (512 if h[6] & 4 else 0)
         self.prg = data[off:off + prg_units * 0x4000]
         off += prg_units * 0x4000

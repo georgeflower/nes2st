@@ -376,4 +376,4 @@ plp_set:
     andi.b  #$0C,d7
     move.b  d7,{VAR_IFLAGS}(a6)
     rts
-""" + interp_source()
+""" + interp_source(getattr(an, "task_switch", False))

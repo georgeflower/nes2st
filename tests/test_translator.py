@@ -297,7 +297,66 @@ def busy_rom():
     return ines([bytes(code)], mapper=0)
 
 
+def tasks_rom():
+    """Little Nemo's scheduler: tasks with their own stacks in page 1; a
+    task gives way with JSR yield (which keeps S and jumps back to the
+    scheduler), and the scheduler carries on with a task by TXS + RTS. One
+    task yields from inside a subroutine."""
+    a = Asm(0xC000)
+    L, op = a.label, a.op
+    L("reset")
+    op("SEI"); op("LDX", "imm", 0xFF); op("TXS")
+    L("vw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vw")
+    op("LDA", "imm", 8); op("STA", "zp", 0x00); op("STA", "zp", 0x04)   # two new tasks
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    L("sched"); op("LDX", "imm", 0xFF); op("TXS"); op("LDY", "imm", 0)
+    L("look"); op("LDA", "zpy" if False else "absy", 0x0000); op("CMP", "imm", 4)
+    op("BCS", "rel", "run")
+    op("INY"); op("INY"); op("INY"); op("INY"); op("CPY", "imm", 8); op("BNE", "rel", "look")
+    op("LDA", "imm", 0); op("STA", "zp", 0x13)
+    L("wait"); op("LDA", "zp", 0x13); op("BEQ", "rel", "wait")
+    op("JMP", "abs", "sched")
+    L("run"); op("STY", "zp", 0x12); op("CMP", "imm", 8); op("BEQ", "rel", "start")
+    op("LDA", "imm", 2); op("STA", "absy", 0x0000)
+    op("LDX", "absy", 0x0002); op("TXS"); op("RTS")
+    L("start"); op("LDA", "imm", 2); op("STA", "absy", 0x0000)
+    op("TYA"); op("ASL", "acc"); op("ASL", "acc"); op("ASL", "acc"); op("ORA", "imm", 0x1F)
+    op("TAX"); op("TXS")
+    op("LDA", "absy", "entries"); op("STA", "zp", 0x10)
+    op("LDA", "absy", "entries+1"); op("STA", "zp", 0x11)
+    op("JMP", "ind", 0x0010)
+    L("yield"); op("PHA"); op("LDY", "zp", 0x12); op("LDA", "imm", 1); op("STA", "absy", 0x0000)
+    op("PLA"); op("STA", "absy", 0x0001); op("TSX"); op("TXA"); op("STA", "absy", 0x0002)
+    op("JMP", "abs", "sched")
+    L("taskA"); op("INC", "zp", 0x20); op("LDA", "imm", 1); op("JSR", "abs", "yield")
+    op("INC", "zp", 0x21); op("LDA", "imm", 2); op("JSR", "abs", "yield"); op("JMP", "abs", "taskA")
+    L("taskB"); op("JSR", "abs", "sub"); op("LDA", "imm", 3); op("JSR", "abs", "yield")
+    op("JMP", "abs", "taskB")
+    L("sub"); op("INC", "zp", 0x22); op("LDA", "imm", 1); op("JSR", "abs", "yield")
+    op("INC", "zp", 0x23); op("RTS")
+    L("nmi"); op("PHA"); op("TXA"); op("PHA")
+    op("LDX", "imm", 0)
+    L("tick"); op("LDA", "zpx", 0x00); op("CMP", "imm", 1); op("BNE", "rel", "nt")
+    op("DEC", "zpx", 0x01); op("BNE", "rel", "nt"); op("LDA", "imm", 4); op("STA", "zpx", 0x00)
+    L("nt"); op("INX"); op("INX"); op("INX"); op("INX"); op("CPX", "imm", 8); op("BNE", "rel", "tick")
+    op("INC", "zp", 0x13)
+    op("PLA"); op("TAX"); op("PLA"); op("RTI")
+    L("entries"); a.word("taskA", 0, "taskB", 0)
+    code = bytearray(a.assemble())
+    code += bytes(0x4000 - len(code))
+    n, r = a.labels["nmi"], a.labels["reset"]
+    code[0x3FFA:0x4000] = bytes((n & 0xFF, n >> 8, r & 0xFF, r >> 8, n & 0xFF, n >> 8))
+    return ines([bytes(code)], mapper=0)
+
+
 class TranslatorTest(unittest.TestCase):
+    def test_tasks_with_their_own_stacks(self):
+        rom = tasks_rom()
+        tr = trace_of(rom, 40)
+        res = run(rom, tr, 30, lambda f: 0)
+        self.assertIsNone(res.error)
+        self.assertTrue(res.ok, "\n".join(res.lines))
+
     def test_nmi_comes_in_on_a_busy_loop(self):
         rom = busy_rom()
         tr = trace_of(rom, 40)

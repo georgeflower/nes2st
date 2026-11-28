@@ -118,6 +118,11 @@ def _handler(op):
         return ["jsr ifetch16", "bra.w interp_jmp_ind"]
     if mn == "JSR":
         return ["bra.w interp_jsr"]
+    if mn == "RTS" and TASK[0]:
+        # every return through the NES stack (a game that switches stacks)
+        return ["addq.b #2,d6", "move.b 0(a2,d6.w),d7", "lsl.w #8,d7",
+                "subq.b #1,d6", "move.b 0(a2,d6.w),d7", "addq.b #1,d6",
+                "addq.w #1,d7", "bra.w interp_goto"]
     if mn == "RTS":
         # RTS used as a jump (known from the traces): pull the address and go
         return [f"move.w {VAR_PC}(a6),d7", "lea rts_jump_table,a1", "jsr find",
@@ -132,7 +137,13 @@ def _handler(op):
     return None
 
 
-def interp_source():
+TASK = [False]
+
+
+def interp_source(task=False):
+    """task: the game switches between stacks (tasks), so JSR and RTS go
+    through the NES stack only, as on the 6502."""
+    TASK[0] = task
     lines = ["""
 ; ---------------------------------------------------------------------------
 ; fallback 6502 interpreter
@@ -190,6 +201,7 @@ interp_jsr:
     subq.b  #1,d6
     jsr     ifetch16
     move.w  d7,{T2}(a6)
+@@TASK_JSR@@
     lea     drop_table,a1
     jsr     find
     beq.s   .call
@@ -285,6 +297,9 @@ interp_bad:
         table.append(name)
         lines.append(f"{name}:")
         lines.extend(x if x.endswith(":") else "    " + x for x in h)
+    lines[0] = lines[0].replace("@@TASK_JSR@@", (
+        "    bra.w   interp_goto         ; tasks: the return address is on the NES stack only"
+        if task else ""))
     lines.append("    even")
     lines.append("interp_table:")
     for i in range(0, 256, 8):
