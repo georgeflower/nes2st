@@ -41,6 +41,8 @@ def compare_run(rom, translated, nmis, buttons, log, top=24, region="pal", **bui
         for k, snap in enumerate(ref.snaps):
             h.run_nmis(1)
             ram, wram = h.ram()
+            if not st.info.get("wram", True):
+                wram = snap[2]          # (no RAM at $6000 on this board)
             diffs = compare(ref, None, snap, ram, wram)
             prog.update(k + 1)
             if diffs:

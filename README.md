@@ -45,6 +45,13 @@ A third game, Kid Icarus (USA/Europe Rev 1, NTSC, MMC1), builds with nothing
 written for it and plays stage 1-1 like the NES (picture checks against the
 tracer's NES), 306 KB once loaded; about 27-29 frames a second in Hatari.
 
+A fourth, Punch-Out!! (USA, NTSC, MMC2: 8 KB PRG banks, 4 KB CHR ROM banks
+picked by latches that the PPU flips when it fetches tile $FD or $FE),
+builds with nothing written for it: title, the opponent screens and the
+first fight match the tracer's pictures; 399 KB once loaded (rarely used
+PRG and CHR banks packed); about 30 frames a second in a fight in Hatari
+(512 KB).
+
 ## Tracer
 
 Needs Python 3.10 or newer, no other packages.
@@ -99,13 +106,17 @@ movie are not supported (the tool says so). The tracer and FCEUX may not count
 frames from the same point, so a movie can drift out of step with the game;
 `--input-offset 1` (or `-1`) moves the input a frame later (or earlier).
 
-Supported mappers so far: NROM (0), MMC1 (1), UxROM (2), CNROM (3), AxROM (7).
+Supported mappers so far: NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3 (4),
+AxROM (7), MMC2 (9). MMC3's scanline IRQ is counted once a rendered line.
+The pictures (`--shots`) fetch CHR through a copy of the mapper fed the
+mapper writes of the frame, so CHR bank switches (and MMC2's latches) show.
 
 It runs at roughly 30 frames per second, so a minute of play takes about two
 minutes to trace.
 
-Locations in the trace are written `b<bank>:<address>` for PRG ROM (16 KB bank
-number), `ram:<address>` and `wram:<address>`.
+Locations in the trace are written `b<bank>:<address>` for PRG ROM (the bank
+number in the mapper's switching unit: 16 KB, or 8 KB for MMC2 and MMC3),
+`ram:<address>` and `wram:<address>`.
 
 ## Analyzer
 
@@ -254,7 +265,11 @@ What the program does on the ST:
   area, say). The tracer counts the frames each bank is used in
   (`bank_frames`); trace again with this version for that.
   (Traces made before `nmi_loops` and `rts_returns` were added still
-  work, but games like Kid Icarus need new ones.)
+  work, but games like Kid Icarus need new ones.) A bank the game maps in
+  more than a quarter of the traced frames is never packed. CHR ROM that
+  MMC2 switches in 4 KB banks is packed the same way when the program is
+  still too big (the tracer's `chr_frames`), with 4 slots. A board with no
+  RAM at $6000 (MMC2) gets none.
 - Low resolution, the 256 NES pixels in the middle, NES lines 24 to 223
   (`--top` moves that window; the ST shows 200 of the 240 lines).
 - Colours: background palette p, colour c is ST colour p*4+c, so the bit
@@ -273,8 +288,13 @@ What the program does on the ST:
   68000 code against it, YM register by register, every frame.
 - Sprites behind the background (attribute bit 5) show only where the
   background is colour 0, like the tracer's pictures.
+- CHR ROM banks (MMC2): the background and sprites are drawn straight from
+  the CHR ROM through the banks in effect. The latches are worked out once a
+  frame for every line (`lat_pass`: tiles $FD/$FE in the nametable rows on
+  show, and sprites with those tiles); a tile row uses the latch it starts
+  with, and a $FD/$FE tile switches the tiles after it.
 - Not done yet: the 8-sprites-a-line limit (all 64 are drawn), the
-  left-column mask, CHR banking. Mappers 0, 1 (MMC1), 2 and 7.
+  left-column mask. Mappers 0, 1 (MMC1), 2, 7 and 9 (MMC2).
 
 Keys: arrows, X or Control = A, Z, Space or Alternate = B, Tab = Select,
 Return = Start, Esc = quit. A joystick in port 1 works too (fire = A).

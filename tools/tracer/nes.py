@@ -51,6 +51,8 @@ class Cartridge:
 
 class Mapper:
     name = "?"
+    bank_size = 0x4000      # PRG switching unit; locations are named b<offset // bank_size>
+    irq = False             # the mapper's IRQ line
 
     def __init__(self, cart):
         self.cart = cart
@@ -62,6 +64,17 @@ class Mapper:
 
     def chr_offset(self, addr):
         return addr % len(self.cart.chr)
+
+    def chr_pages(self):
+        """The 1 KB pages of CHR ROM the PPU can show now (for CHR ROM that
+        the mapper switches; empty otherwise)."""
+        return ()
+
+    def switched_bank(self, addr):
+        """The bank mapped at addr if addr is in a switched window, else None."""
+        if 0x8000 <= addr < 0xC000:
+            return self.prg_offset(addr) // self.bank_size
+        return None
 
     def write(self, addr, value, rmw_second):
         """Returns True if the write changed banking."""
@@ -184,7 +197,156 @@ class AxROM(Mapper):
         return (self.bank % banks) * 0x8000 + (addr - 0x8000)
 
 
-MAPPERS = {0: NROM, 1: MMC1, 2: UxROM, 3: CNROM, 7: AxROM}
+class MMC2(Mapper):
+    """Mapper 9 (Punch-Out!!): one switched 8 KB bank at $8000, the last
+    three fixed at $A000-$FFFF; two 4 KB CHR banks, each picked from two
+    registers by a latch that flips when the PPU fetches tile $FD or $FE."""
+    name = "MMC2"
+    bank_size = 0x2000
+
+    def __init__(self, cart):
+        super().__init__(cart)
+        self.prg = 0
+        self.chr_regs = [0, 0, 0, 0]    # $0000 FD, $0000 FE, $1000 FD, $1000 FE
+        self.latch = [1, 1]             # 0 = FD, 1 = FE
+
+    def write(self, addr, value, rmw_second):
+        r = addr >> 12
+        if r == 0xA:
+            self.prg = value & 0x0F
+            return True
+        if 0xB <= r <= 0xE:
+            self.chr_regs[r - 0xB] = value & 0x1F
+        elif r == 0xF:
+            self.mirroring = "h" if value & 1 else "v"
+        return False
+
+    def prg_offset(self, addr):
+        n = self.prg_len // 0x2000
+        if addr < 0xA000:
+            b = self.prg % n
+        else:
+            b = n - 3 + ((addr - 0xA000) >> 13)
+        return b * 0x2000 + (addr & 0x1FFF)
+
+    def chr_offset(self, addr):
+        half = (addr >> 12) & 1
+        bank = self.chr_regs[half * 2 + self.latch[half]]
+        return (bank * 0x1000 + (addr & 0x0FFF)) % len(self.cart.chr)
+
+    def switched_bank(self, addr):
+        if 0x8000 <= addr < 0xA000:
+            return self.prg % (self.prg_len // 0x2000)
+        return None
+
+    def chr_pages(self):
+        n = len(self.cart.chr) // 0x1000
+        return {(r % n) * 4 + k for r in self.chr_regs for k in range(4)}
+
+    def ppu_fetch(self, addr):
+        """The PPU fetched a pattern byte at addr (after using it)."""
+        a = addr & 0x1FF8
+        if addr & 0x1000:
+            if a == 0x1FD8:
+                self.latch[1] = 0
+            elif a == 0x1FE8:
+                self.latch[1] = 1
+        elif addr == 0x0FD8:
+            self.latch[0] = 0
+        elif addr == 0x0FE8:
+            self.latch[0] = 1
+
+
+class MMC3(Mapper):
+    """Mapper 4: two switched 8 KB banks and two fixed ones (which pair
+    swaps with $C000 depends on a mode bit), 2 KB and 1 KB CHR banks, and an
+    IRQ counted down once a scanline."""
+    name = "MMC3"
+    bank_size = 0x2000
+
+    def __init__(self, cart):
+        super().__init__(cart)
+        self.select = 0
+        self.regs = [0, 2, 4, 5, 6, 7, 0, 1]
+        self.irq_latch = 0
+        self.counter = 0
+        self.reload = False
+        self.irq_on = False
+        self.irq = False
+
+    def write(self, addr, value, rmw_second):
+        even = not addr & 1
+        if addr < 0xA000:
+            if even:
+                changed = (self.select ^ value) & 0x40
+                self.select = value
+                return bool(changed)
+            r = self.select & 7
+            self.regs[r] = value
+            return r >= 6
+        if addr < 0xC000:
+            if even and not self.cart.four_screen:
+                self.mirroring = "h" if value & 1 else "v"
+            return False
+        if addr < 0xE000:
+            if even:
+                self.irq_latch = value
+            else:
+                self.counter = 0
+                self.reload = True
+            return False
+        if even:
+            self.irq_on = False
+            self.irq = False
+        else:
+            self.irq_on = True
+        return False
+
+    def prg_offset(self, addr):
+        n = self.prg_len // 0x2000
+        w = (addr - 0x8000) >> 13
+        swap = self.select & 0x40
+        if w == 0:
+            b = n - 2 if swap else self.regs[6]
+        elif w == 1:
+            b = self.regs[7]
+        elif w == 2:
+            b = self.regs[6] if swap else n - 2
+        else:
+            b = n - 1
+        return (b % n) * 0x2000 + (addr & 0x1FFF)
+
+    def chr_offset(self, addr):
+        a = addr ^ (0x1000 if self.select & 0x80 else 0)
+        if a < 0x1000:
+            bank = (self.regs[a >> 11] & 0xFE) * 0x400 + (a & 0x7FF)
+        else:
+            bank = self.regs[2 + ((a - 0x1000) >> 10)] * 0x400 + (a & 0x3FF)
+        return bank % len(self.cart.chr)
+
+    def switched_bank(self, addr):
+        if 0x8000 <= addr < 0xE000:
+            w = (addr - 0x8000) >> 13
+            if w == 1 or w == (2 if self.select & 0x40 else 0):
+                return self.prg_offset(addr) // 0x2000
+        return None
+
+    def chr_pages(self):
+        n = len(self.cart.chr) // 0x400
+        return {self.chr_offset(a) // 0x400 for a in range(0, 0x2000, 0x400)} if n else ()
+
+    def scanline(self):
+        """The PPU's A12 rose (once a rendered line, sprites at $1000)."""
+        if self.counter == 0 or self.reload:
+            self.counter = self.irq_latch
+            self.reload = False
+        else:
+            self.counter -= 1
+        if self.counter == 0 and self.irq_on:
+            self.irq = True
+
+
+MAPPERS = {0: NROM, 1: MMC1, 2: UxROM, 3: CNROM, 4: MMC3, 7: AxROM, 9: MMC2}
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +509,9 @@ class Bus:
             return
         if addr >= 0x8000:
             changed = self.nes.mapper.write(addr, value, self.rmw_second_write)
+            log = self.nes.ppu.log
+            if log is not None:
+                log.append((self.nes.cpu.cycles, "map", (addr, value, self.rmw_second_write)))
             if self.on_bank_write:
                 self.on_bank_write(addr, value, changed)
             return
@@ -396,9 +561,27 @@ class NES:
         end = start + self.frame_cycles
         s0_done = False
         vbl_done = pre_done = False
+        mapper = self.mapper
+        counts_lines = hasattr(mapper, "scanline")
+        cpl = self.cycles_per_line
+        line_clock = 0          # the next line whose A12 rise is due (0-239, then the pre-render line)
+        clock_at = start + 260 / 3
         while cpu.cycles < end:
             cpu.step()
             c = cpu.cycles
+            if counts_lines:
+                while c >= clock_at and line_clock is not None:
+                    if ppu.mask & 0x18:
+                        mapper.scanline()
+                    if line_clock < 239:
+                        line_clock += 1
+                        clock_at = start + line_clock * cpl + 260 / 3
+                    elif line_clock == 239:
+                        line_clock = self.lines - 1
+                        clock_at = start + line_clock * cpl + 260 / 3
+                    else:
+                        line_clock = None
+                cpu.irq_line = mapper.irq
             if not s0_done and ppu.mask & 0x18:
                 y = ppu.oam[0]
                 if y < 239 and c >= start + (y + 1) * self.cycles_per_line:

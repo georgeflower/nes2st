@@ -47,7 +47,7 @@ def report_md(an, rom_name, trace_frames):
     j = an.to_json()
     lines = [f"# nes2st analysis: {rom_name}", ""]
     lines.append(f"ROM SHA-1 `{an.cart.sha1}`, mapper {an.cart.mapper} ({an.nes.mapper.name}), "
-                 f"{an.banks} x 16 KB PRG, traces cover {trace_frames} frames.")
+                 f"{an.banks} x {an.U // 1024} KB PRG, traces cover {trace_frames} frames.")
     fw = ", ".join(f"${k} = {v or 'switched'}" for k, v in j["fixed_windows"].items())
     lines += ["", f"Bank windows: {fw}.", ""]
 

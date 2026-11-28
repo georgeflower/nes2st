@@ -14,7 +14,8 @@ bank along the code:
   under any bank;
 - the traces add the banks actually seen at each fixed-bank JSR/JMP.
 
-Only for the usual layout: $8000 switched, $C000 fixed (MMC1 mode 3, UxROM).
+Only for layouts with one switched window at $8000 and the rest fixed
+(MMC1 mode 3, UxROM, MMC2).
 """
 
 from collections import defaultdict
@@ -30,11 +31,12 @@ class BankFlow:
 
     def applicable(self):
         an = self.an
-        return (not an.pair32 and an.fixed[0x8000] is None and an.fixed[0xC000] is not None)
+        return not an.pair32 and len(an.switched) == 1 and an.fixed[0xE000 if an.U == 0x2000 else 0xC000] is not None
 
     def free(self, loc):
         """Code whose $8000 bank is not fixed by where it lives."""
-        return loc[0] in ("ram", "wram") or (loc[0].startswith("b") and loc[1] >= 0xC000)
+        an = self.an
+        return loc[0] in ("ram", "wram") or (loc[0].startswith("b") and not an.is_switched(loc[1]))
 
     # -- which fixed-bank functions leave the bank alone --------------------
     def transparent(self):

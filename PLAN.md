@@ -494,10 +494,53 @@ loaded (no packed banks); Hatari, 512 KB: title 28.7, stage 1-1 27.2
 frames a second (of 60). Game code (b7, b2, b4) is about 40 % of the time
 in play, sprites about 25 %.
 
-Next: mappers. MMC2 (Punch-Out!!, mapper 9: 8 KB PRG banks, CHR banks
-switched by the PPU reading tiles $FD/$FE) and MMC3 (Little Nemo, mapper
-4: 8 KB PRG banks, 1-2 KB CHR banks, scanline IRQ). Both need CHR ROM
-banking in the renderer.
+Fourth game: Punch-Out!! (USA, NTSC, MMC2, 128 KB PRG + 128 KB CHR ROM).
+
+- Tracer: MMC2 and MMC3 mappers (MMC3's IRQ counter clocked once a
+  rendered line at cycle 260, and on the pre-render line). Mappers have
+  `bank_size` (8 KB for these two): locations are b<8 KB bank>.
+  `switched_bank()` for bank_frames, `chr_pages()` for the new
+  `chr_frames` (1 KB CHR pages a frame could show).
+- Pictures: FrameState keeps a copy of the mapper; mapper writes go into the
+  frame's log and are applied line by line; CHR is fetched through the copy
+  (MMC2's latches flip on $xFD8/$xFE8 fetches; the frame is drawn once first
+  so the latches start where the last frame left them). Background fetched
+  a tile at a time, sprites line by line.
+- Analyzer: windows of the bank unit (`U`), `fixed`, `switched`,
+  `fixed_start`/`fixed_off` (the fixed banks from the last switched window
+  up are one run of PRG), `win_of`, `is_switched`. BankFlow only with one
+  switched window. A vblank wait may rewrite constants to $2000/$2001 each
+  time round (Punch-Out!!).
+- Translator/runtime: a3 points at the window at $8000 (16 or 8 KB); a
+  second switched window (MMC3 $A000) is read through mem_read
+  (`bank2_ptr`, VAR_BANK2 in the dispatch key); fixed area at
+  prg + fixed_off. `find` works out the key of an address in the fixed
+  banks from the address.
+- ST: MMC2 mapper writes (PRG, 4 CHR registers, mirroring). The whole CHR
+  ROM is in the program; `half_base` gives a half's 4 KB bank from the
+  registers and the latch bits; build_some takes pattern pointers from four
+  1 KB pages (`bg_pg`), flipping them at a $FD/$FE tile; `lat_pass` works
+  out the latches at every line (rows' last $FD/$FE tile, cached per
+  nametable row until written; sprite events sorted by line); line keys
+  carry the row's latches; sprites take their bank from the latch at their
+  top line (the sprite cache key has the bank). CHR register changes redraw
+  everything.
+- Memory: 428 KB as it is. No RAM at $6000 on MMC2 boards (and no code
+  touching it): no wram; no 8 KB CHR copy when the CHR is banked; stack
+  4 KB. Banks used in more than a quarter of the frames are never packed;
+  PRG banks 1-6, 9, 10, 12 packed (1 slot): 405 KB; then 17 of the 32 CHR
+  banks packed with 4 slots (`choose_chr_plan`, `chr_fix` unpacks the
+  banks the registers pick, at the start of a picture): 399 KB, which runs
+  in Hatari with 512 KB (EmuTOS). 404 KB did not.
+- Tests: Mmc2Test (picture with latch tiles in the nametable and a $FD
+  sprite, plain and with every CHR and PRG bank packed; RAM against the
+  6502 with 8 KB banks switched every NMI).
+- Results: title, opponent screens, the Glass Joe fight match the tracer's
+  pictures (an animation frame or two out); Hatari 512 KB: 55 frames a
+  second on the menus, about 30 in the fight (sprites are most of the time).
+
+Next: MMC3 (Little Nemo, mapper 4: two switched 8 KB windows, 1-2 KB CHR
+banks, the scanline IRQ for its status bar).
 
 1. Done, small left-overs: io_read/io_write save only the registers each
    path uses (PPU writes: two instead of four; $2007 first in the

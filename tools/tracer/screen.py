@@ -34,20 +34,45 @@ class FrameState:
         # the four nametables as the PPU sees them (mirroring applied)
         self.nt = bytes(p.vram_read(0x2000 + i) for i in range(0x1000))
         self.chr = bytes(p.vram_read(i) for i in range(0x2000))
+        # CHR ROM that the mapper banks during the frame: a copy of the
+        # mapper, fed the mapper writes logged during the frame
+        self.mapper = None
+        if not nes.cart.chr_ram and type(nes.mapper).__name__ not in ("NROM", "UxROM", "AxROM"):
+            self.mapper = _clone(nes.mapper)
+            self.chr_rom = nes.cart.chr
         self.start = nes._frame_start
         self.cycles_per_line = nes.cycles_per_line
 
 
-def _tile_row(chr_, base, tile, row):
-    lo = chr_[base + tile * 16 + row]
-    hi = chr_[base + tile * 16 + row + 8]
-    return [((lo >> (7 - b)) & 1) | (((hi >> (7 - b)) & 1) << 1) for b in range(8)]
+def _clone(m):
+    import copy
+    c = copy.copy(m)
+    for k, v in vars(m).items():
+        if isinstance(v, list):
+            setattr(c, k, list(v))
+    return c
 
 
 def render(st, log):
     """Draw a frame: returns 256*240 palette indices (0-63).
-    `log` is [(cpu cycle, register, value)] for $2000/$2005/$2006 writes
-    and $2002 reads (value None) during the frame."""
+    `log` is [(cpu cycle, register, value)] for $2000/$2005/$2006 writes,
+    $2002 reads (value None) and mapper writes (register "map") during the
+    frame."""
+    m = getattr(st, "mapper", None)
+    if m is not None and hasattr(m, "ppu_fetch"):
+        # MMC2 latches keep what the last frame's fetches left in them; the
+        # tracer does not draw every frame, so take them from this frame
+        # drawn once (the same tiles a frame earlier, as a rule)
+        first = _clone(m)
+        st.mapper = first
+        _render(st, log)
+        start = _clone(m)
+        start.latch = list(first.latch)
+        st.mapper = start
+    return _render(st, log)
+
+
+def _render(st, log):
     events = log  # already in order
     ei = 0
     ctrl, t, fine_x, w = st.ctrl, st.t, st.fine_x, st.w
@@ -57,6 +82,21 @@ def render(st, log):
     out = bytearray([backdrop]) * (256 * 240)
     bg_opaque = bytearray(256 * 240)
     show_bg, show_spr = st.mask & 0x08, st.mask & 0x10
+    m = getattr(st, "mapper", None)
+    if m is None:
+        chr_ = st.chr
+
+        def fetch(a):
+            return chr_[a]
+    else:
+        rom = st.chr_rom
+        latch = getattr(m, "ppu_fetch", None)
+
+        def fetch(a):
+            b = rom[m.chr_offset(a)]
+            if latch is not None:
+                latch(a)
+            return b
     for y in range(240):
         line_start = st.start + y * st.cycles_per_line
         while ei < len(events) and events[ei][0] < line_start:
@@ -81,32 +121,44 @@ def render(st, log):
                     t = (t & 0x7F00) | val
                     v = t
                 w = not w
+            elif reg == "map" and m is not None:
+                m.write(val[0], val[1], val[2])
         if y == 0:
             v = t
         else:
             v = (v & ~0x041F) | (t & 0x041F)
+        row = y * 256
         if show_bg:
             base = 0x1000 if ctrl & 0x10 else 0
             fy = (v >> 12) & 7
             cy = (v >> 5) & 31
             ntv = (v >> 11) & 1
             x_off = (v & 31) * 8 + fine_x + ((v >> 10) & 1) * 256
-            row = y * 256
-            for x in range(0 if st.mask & 0x02 else 8, 256):
-                sx = (x_off + x) & 511
-                nth = sx >> 8
-                cx = (sx & 255) >> 3
+            first = 0 if st.mask & 0x02 else 8
+            # the 33 tiles the line touches, fetched in order
+            for k in range(33):
+                sx0 = (x_off - fine_x + k * 8) & 511
+                nth = sx0 >> 8
+                cx = (sx0 & 255) >> 3
                 nt = (ntv << 1 | nth) * 0x400
                 tile = st.nt[nt + cy * 32 + cx] if cy < 30 else 0
                 attr = st.nt[nt + 0x3C0 + (cy >> 2) * 8 + (cx >> 2)] if cy < 30 else 0
                 shift = ((cy & 2) << 1) | (cx & 2)
-                pbits = (attr >> shift) & 3
+                pb = ((attr >> shift) & 3) * 4
                 a = base + tile * 16 + fy
-                bit = 7 - (sx & 7)
-                c = ((st.chr[a] >> bit) & 1) | (((st.chr[a + 8] >> bit) & 1) << 1)
-                if c:
-                    out[row + x] = pal[pbits * 4 + c] & 0x3F
-                    bg_opaque[row + x] = 1
+                lo = fetch(a)
+                hi = fetch(a + 8)
+                for bx in range(8):
+                    x = k * 8 + bx - fine_x
+                    if x < first or x > 255:
+                        continue
+                    bit = 7 - bx
+                    c = ((lo >> bit) & 1) | (((hi >> bit) & 1) << 1)
+                    if c:
+                        out[row + x] = pal[pb + c] & 0x3F
+                        bg_opaque[row + x] = 1
+        if show_spr:
+            _sprites_line(st, y, ctrl, fetch, out, bg_opaque)
         # next line: fine y, then coarse y (wrapping at 30 into the other table)
         if (v & 0x7000) != 0x7000:
             v += 0x1000
@@ -121,38 +173,40 @@ def render(st, log):
             else:
                 cy += 1
             v = (v & ~0x03E0) | (cy << 5)
-    if show_spr:
-        tall = st.ctrl & 0x20
-        sbase = 0x1000 if st.ctrl & 0x08 else 0
-        # draw from the back so lower-numbered sprites end up in front
-        for i in range(63, -1, -1):
-            sy, tile, attr, sx = st.oam[i * 4:i * 4 + 4]
-            sy += 1
-            if sy >= 240:
-                continue
-            h = 16 if tall else 8
-            for r in range(h):
-                yy = sy + r
-                if yy >= 240:
-                    break
-                rr = (h - 1 - r) if attr & 0x80 else r
-                if tall:
-                    base = 0x1000 if tile & 1 else 0
-                    tt = (tile & 0xFE) + (rr >> 3)
-                    bits = _tile_row(st.chr, base, tt, rr & 7)
-                else:
-                    bits = _tile_row(st.chr, sbase, tile, rr)
-                if attr & 0x40:
-                    bits.reverse()
-                for b, c in enumerate(bits):
-                    xx = sx + b
-                    if not c or xx >= 256 or (xx < 8 and not st.mask & 0x04):
-                        continue
-                    k = yy * 256 + xx
-                    if attr & 0x20 and bg_opaque[k]:
-                        continue
-                    out[k] = pal[0x10 + (attr & 3) * 4 + c] & 0x3F
     return out
+
+
+def _sprites_line(st, y, ctrl, fetch, out, bg_opaque):
+    """The sprites on line y (all of them, no 8-a-line limit); lower-numbered
+    sprites in front."""
+    tall = ctrl & 0x20
+    h = 16 if tall else 8
+    sbase = 0x1000 if ctrl & 0x08 else 0
+    row = y * 256
+    rows = []
+    for i in range(64):
+        sy, tile, attr, sx = st.oam[i * 4:i * 4 + 4]
+        r = y - (sy + 1)
+        if not 0 <= r < h:
+            continue
+        rr = (h - 1 - r) if attr & 0x80 else r
+        if tall:
+            base = 0x1000 if tile & 1 else 0
+            a = base + ((tile & 0xFE) + (rr >> 3)) * 16 + (rr & 7)
+        else:
+            a = sbase + tile * 16 + rr
+        rows.append((sx, attr, fetch(a), fetch(a + 8)))
+    for sx, attr, lo, hi in reversed(rows):
+        for b in range(8):
+            bit = b if attr & 0x40 else 7 - b
+            c = ((lo >> bit) & 1) | (((hi >> bit) & 1) << 1)
+            xx = sx + b
+            if not c or xx >= 256 or (xx < 8 and not st.mask & 0x04):
+                continue
+            k = row + xx
+            if attr & 0x20 and bg_opaque[k]:
+                continue
+            out[k] = st.palette[0x10 + (attr & 3) * 4 + c] & 0x3F
 
 
 def write_png(path, indices, scale=2, width=256, height=240):

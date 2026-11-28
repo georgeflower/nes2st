@@ -52,6 +52,8 @@ class Tracer:
         self.ram_code_changed = set()             # RAM/WRAM sites whose bytes changed between runs
         self.mapped = defaultdict(set)            # JSR/JMP site outside $8000-$BFFF -> banks at $8000
         self.bank_frames = defaultdict(int)       # bank at $8000 -> frames it was run or read in
+        self.chr_frames = defaultdict(int)        # 1 KB CHR ROM page -> frames it could be on show
+        self._chr_frame = -1
         self._bank_frame = {}
         self.nmi_loops = defaultdict(int)         # back branch/JMP -> NMIs that came in while it went round
         self._last_back = None
@@ -71,7 +73,8 @@ class Tracer:
     # -- location naming ---------------------------------------------------
     def loc(self, addr):
         if addr >= 0x8000:
-            return f"b{self.nes.mapper.prg_offset(addr) // 0x4000}:{addr:04X}"
+            m = self.nes.mapper
+            return f"b{m.prg_offset(addr) // m.bank_size}:{addr:04X}"
         if addr < 0x2000:
             return f"ram:{addr & 0x7FF:04X}"
         if 0x6000 <= addr < 0x8000:
@@ -92,18 +95,24 @@ class Tracer:
         if r == "ram" or r == "wram":
             self._note_ram_code(site, pc, opcode, mode)
 
-        if 0x8000 <= pc < 0xC000 or (ea is not None and 0x8000 <= ea < 0xC000
-                                      and mn not in ("JMP", "JSR")):
-            b = self.nes.mapper.prg_offset(0x8000) // 0x4000
+        m = self.nes.mapper
+        if self._chr_frame != self.nes.frame:
+            self._chr_frame = self.nes.frame
+            for pg in m.chr_pages():
+                self.chr_frames[pg] += 1
+        b = m.switched_bank(pc)
+        if b is None and ea is not None and mn not in ("JMP", "JSR"):
+            b = m.switched_bank(ea)
+        if b is not None:
             fr = self.nes.frame
             if self._bank_frame.get(b) != fr:
                 self._bank_frame[b] = fr
                 self.bank_frames[b] += 1
 
-        if (mn == "JSR" or mn == "JMP") and not 0x8000 <= pc < 0xC000:
+        if (mn == "JSR" or mn == "JMP") and m.switched_bank(pc) is None:
             banks = self.mapped[site]
             if len(banks) < 16:
-                banks.add(self.nes.mapper.prg_offset(0x8000) // 0x4000)
+                banks.add(m.prg_offset(0x8000) // m.bank_size)
 
         if self._int_depth == 0:
             # Was the last loop to go round in the main thread before an
@@ -245,6 +254,7 @@ class Tracer:
             "ram_code_changed": sorted(self.ram_code_changed),
             "mapped": {k: [f"b{b}" for b in sorted(v)] for k, v in sorted(self.mapped.items())},
             "bank_frames": {f"b{b}": n for b, n in sorted(self.bank_frames.items())},
+            "chr_frames": {str(b): n for b, n in sorted(self.chr_frames.items())},
             "nmi_loops": dict(sorted(self.nmi_loops.items())),
             "illegal": self.illegal,
         }
@@ -268,7 +278,7 @@ def merge(a, b):
         for k, v in b.get(key, {}).items():
             m.setdefault(k, set()).update(v)
         out[key] = {k: sorted(v) for k, v in sorted(m.items())}
-    for key in ("dropped_returns", "bank_frames", "nmi_loops"):
+    for key in ("dropped_returns", "bank_frames", "nmi_loops", "chr_frames"):
         m = dict(a.get(key, {}))
         for k, v in b.get(key, {}).items():
             m[k] = m.get(k, 0) + v

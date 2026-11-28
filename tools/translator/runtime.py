@@ -27,7 +27,8 @@ VAR_TMP = 4      # word: scratch for the runtime
 VAR_TMP2 = 6     # word: scratch for the runtime
 VAR_ICOUNT = 8   # long: instructions the interpreter has run
 VAR_KEY = 12     # long: dispatch cache key
-VARS_SIZE = 16
+VAR_BANK2 = 16   # byte: PRG bank at $A000 when that window is switched too (MMC3)
+VARS_SIZE = 20
 
 HOOKS = [
     "io_read",        # a0.w = address -> d7.b
@@ -50,10 +51,58 @@ KEY_RAM = 0x40
 KEY_WRAM = 0x41
 
 
-def runtime_source(fixed_bank):
-    """Assembly for the runtime routines. `fixed_bank` is the PRG bank at
-    $C000 (the dispatch key for addresses there)."""
+def _fixed_key(an):
+    """d7.w = an address in the fixed windows -> d6 = its bank (the
+    dispatch key)."""
+    if an.U == 0x4000:
+        return f"    moveq   #{an.fixed[an.fixed_start]},d6"
+    first = an.fixed[an.fixed_start]
+    return f"""    move.w  d7,d6
+    subi.w  #${an.fixed_start:04X},d6
+    rol.w   #3,d6
+    andi.w  #7,d6
+    addi.w  #{first},d6"""
+
+
+def _bank_key(an):
+    """d7.w = an address in a switched window -> d6 = the bank there."""
+    if len(an.switched) > 1:
+        return f"""    moveq   #0,d6
+    cmpi.w  #$A000,d7
+    bcc.s   .w2
+    move.b  {VAR_BANK}(a6),d6
+    bra.s   .key
+.w2:
+    move.b  {VAR_BANK2}(a6),d6"""
+    return f"""    moveq   #0,d6
+    move.b  {VAR_BANK}(a6),d6"""
+
+
+def _read_switched(an):
+    """mem_read for $8000 up to the fixed windows."""
+    U = an.U
+    a3_end = 0x8000 + U
+    out = f"""    cmpi.w  #${a3_end:04X},d7
+    bcc.s   .sw2
+    andi.w  #${U - 1:04X},d7
+    move.b  0(a3,d7.w),d7
+    rts
+.sw2:"""
+    if a3_end < an.fixed_start:
+        out += f"""
+    andi.w  #${U - 1:04X},d7
+    movea.l bank2_ptr,a0
+    move.b  0(a0,d7.w),d7
+    rts"""
+    return out
+
+
+def runtime_source(an):
+    """Assembly for the runtime routines, for the analyzer's bank layout:
+    the PRG window(s) the game switches, and the fixed banks from
+    an.fixed_start up (at prg + an.fixed_off)."""
     from .interp import interp_source
+    fs = an.fixed_start
     return f"""
 ; ---------------------------------------------------------------------------
 ; nes2st runtime
@@ -68,13 +117,12 @@ find:
     andi.l  #$FFFF,d7
     cmpi.w  #$8000,d7
     bcs.s   .low
-    cmpi.w  #$C000,d7
+    cmpi.w  #${fs:04X},d7
     bcc.s   .fixed
-    moveq   #0,d6
-    move.b  {VAR_BANK}(a6),d6
+{_bank_key(an)}
     bra.s   .key
 .fixed:
-    moveq   #{fixed_bank},d6
+{_fixed_key(an)}
     bra.s   .key
 .low:
     moveq   #{KEY_RAM},d6
@@ -126,8 +174,8 @@ dispatch:
     move.w  d7,{VAR_TMP}(a6)
     swap    d7
     clr.w   d7
-    move.b  {VAR_BANK}(a6),d7
-    swap    d7                  ; key: bank, address
+{"    move.b  %d(a6),d7%s    lsl.w   #8,d7%s" % (VAR_BANK2, chr(10), chr(10)) if len(an.switched) > 1 else ""}    move.b  {VAR_BANK}(a6),d7
+    swap    d7                  ; key: bank(s), address
     move.l  d7,{VAR_KEY}(a6)
     lsr.w   #5,d7
     add.w   {VAR_TMP}(a6),d7
@@ -230,16 +278,14 @@ mem_read:
     bcs.s   .io
     cmpi.w  #$8000,d7
     bcs.s   .wram
-    cmpi.w  #$C000,d7
+    cmpi.w  #${fs:04X},d7
     bcs.s   .sw
-    andi.w  #$3FFF,d7
-    lea     prg+{fixed_bank * 0x4000},a0
+    subi.w  #${fs:04X},d7
+    lea     prg+{an.fixed_off},a0
     move.b  0(a0,d7.w),d7
     rts
 .sw:
-    andi.w  #$3FFF,d7
-    move.b  0(a3,d7.w),d7
-    rts
+{_read_switched(an)}
 .wram:
     subi.w  #$6000,d7
     move.b  0(a4,d7.w),d7

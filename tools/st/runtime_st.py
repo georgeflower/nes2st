@@ -27,7 +27,7 @@ interrupts, and the VBL work is done in the frame wait.
 from tools.tracer.screen import NES_PALETTE
 
 SCREEN_BYTES = 32000
-STACK_SIZE = 8192
+STACK_SIZE = 4096
 SC_N = 32            # sprite cache: entries of 16 lines, colours and mask
 SPRITE_LIST = 4 + 64 * 28             # count + an entry per sprite
 
@@ -45,7 +45,7 @@ JOY = {0x10: 0, 0x20: 1, 0x40: 2, 0x80: 3, 0x01: 7}   # NES bit: IKBD joystick b
 KEY_ESC = 0x01
 
 
-def bss_layout(screens=2, slots=0):
+def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, chr_slots=0):
     """(name, size, alignment) of everything that needs no space on disk."""
     longs = ["tick", "last_tick", "pend_base", "old_vbl", "old_acia", "old_ssp", "old_sp",
              "old_phys", "old_log", "scr_back", "scr_front", "rg_dest", "frames"]
@@ -56,7 +56,11 @@ def bss_layout(screens=2, slots=0):
               "mmc1_ctrl", "mmc1_chr0", "mmc1_chr1", "mmc1_prg", "rmw2", "phase", "in_nmi",
               "top_ctrl", "top_mask", "top_finex", "split_flag", "wrote2006", "flip_state",
               "quit", "joy", "ikbd_left", "ikbd_kind", "rg_fx", "rg_ctrl", "cur_bank"]
-    out = [("vars", 16, 4), ("nes_ram", 0x800, 4), ("wram", 0x2000, 4), ("chr", 0x2000, 4),
+    out = [("vars", 20, 4), ("chr_regs", 8, 2), ("chr_old", 8, 2), ("lat_start", 2, 2),
+           ("lat_line", 240, 2), ("lat_old", 240, 2), ("kh_y", 2, 2), ("bg_pg", 16, 4),
+           ("bg_lst", 2, 2), ("rt_cache", 256, 2), ("strig", 65 * 4, 2), ("sc_ptr", 4, 4),
+           ("sc_kb", 2, 2), ("nes_ram", 0x800, 4), ("wram", 0x2000 if wram else 0, 4),
+           ("chr", 0x2000 if chr_buf else 0, 4),
            ("ntram", 0x800, 4), ("oam", 256, 4), ("nes_pal", 32, 4), ("linebuf", 34 * 4, 4),
            ("tiles", 34 * 6, 4), ("keys", 128, 4), ("pend_pal", 32, 4), ("old_pal", 32, 4),
            ("spr_sel", 48, 4), ("nt_map", 8, 4), ("cur_par", 20, 4), ("last_par", 20, 4),
@@ -80,16 +84,19 @@ def bss_layout(screens=2, slots=0):
             ("stack", STACK_SIZE, 4)]
     if slots:
         out += [("slot_bank", 8, 2), ("slot_age", 16, 2), ("slot_clock", 2, 2),
-                ("slots", slots * 0x4000, 4)]
+                ("slots", slots * slot_size, 4)]
+    out += [("chr_tab", 256 * 4, 4), ("cslot_bank", 16, 2), ("cslot_age", 32, 2),
+            ("cclock", 2, 2), ("cslots", chr_slots * 4096, 4)]
     return out
 
 
-def bss_symbols(start, screens=2, slots=0):
+def bss_symbols(start, screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True,
+                chr_slots=0):
     """Symbol -> address for a BSS starting at `start`; also bss_len. On a
     real ST (not the test build) one screen is TOS's own (screens=1);
     `slots`: 16 KB places to unpack packed ROM banks into."""
     syms, a = {}, start
-    for name, size, align in bss_layout(screens, slots):
+    for name, size, align in bss_layout(screens, slots, slot_size, chr_buf, wram, chr_slots):
         a = (a + align - 1) & ~(align - 1)
         syms[name] = a
         a += size
@@ -162,10 +169,22 @@ pmask:                  ; attribute palette -> plane 2 and 3 masks
 class StSource:
     def __init__(self, mapper, mapper_obj, chr_ram, prg_banks, fixed, entries, top=24,
                  test=False, autoplay=None, split_delay=2, max_skip=1, hstep=1, region="pal",
-                 bank_plan=None):
+                 bank_plan=None, layout=None, wram=True):
         self.mapper = mapper          # iNES mapper number
+        # PRG bank unit, where the fixed banks start (CPU address, PRG offset)
+        lay = layout or {"U": 0x4000, "fixed_start": 0xC000, "fixed_off": fixed * 0x4000}
+        self.U = lay["U"]
+        self.shift = self.U.bit_length() - 1
+        self.fixed_start = lay["fixed_start"]
+        self.fixed_off = lay["fixed_off"]
         self.m = mapper_obj           # the tracer's mapper object, at power-on
         self.chr_ram = chr_ram
+        self.wram = wram              # False: the board has no RAM at $6000 (none kept)
+        # CHR ROM switched in 4 KB (MMC2) banks: the pictures are drawn
+        # straight from the whole CHR ROM, through the banks in effect
+        self.chr_banked = (not chr_ram) and mapper == 9
+        self.chr_banks = 32           # 4 KB CHR banks (set by the builder)
+        self.chr_plan = None          # {"cold": [4 KB banks kept packed], "slots": n}
         self.prg_banks = prg_banks
         self.fixed = fixed
         self.entries = entries        # name -> (label or None, 6502 address)
@@ -186,15 +205,59 @@ class StSource:
         return f"    move.w  #${addr:04X},d7\n    {how}     interp"
 
     def source(self):
-        return "\n".join([self.system(), self.hooks(), self.ppu(), self.mapper_code(),
+        src = "\n".join([self.system(), self.hooks(), self.ppu(), self.mapper_code(),
+                          self.chr_bank_code(),
                           self.frame(), self.render(), self.sprites(), self.interrupts(),
                           self.sound(),
                           tables()])
+        for k, v in (self._chr_marks_banked() if self.chr_banked else CHR_MARKS_PLAIN).items():
+            src = src.replace(f"@@{k}@@", v)
+        return src
+
+    def _chr_marks_banked(self):
+        return {
+            "BS_BASE": "    bsr.w   bg_pages\n    lea     bg_pg,a2",
+            "BS_TILE": """    move.w  d4,d0
+    lsr.w   #6,d0
+    lsl.w   #2,d0
+    move.l  0(a2,d0.w),a5
+    move.w  d4,d0
+    andi.w  #63,d0
+    lsl.w   #4,d0
+    adda.w  d0,a5
+    cmpi.b  #$FD,d4
+    bcs.s   .nl
+    cmpi.b  #$FF,d4
+    beq.s   .nl
+    bsr.w   bg_latch            ; MMC2: the tiles after it use the other bank
+.nl:""",
+            "BS_BLANK": "(a2)",
+            "KHI_LAT": """    move.w  kh_y,d0             ; the latches at the row's first line
+    lea     lat_line,a0
+    moveq   #3,d2
+    and.b   0(a0,d0.w),d2
+    lsl.w   #8,d2
+    or.w    d2,d1
+""",
+            "SPR_PAGE": "    bsr.w   spr_page\n",
+            "SC_KB": "    move.w  sc_kb,d0\n    lsl.w   #8,d0\n    or.w    d0,d2\n",
+            "SC_SRC": "    move.l  sc_ptr,a2",
+            "VP_CHR": "    bra.w   chr_ptr",
+            "CHR_MASK": f"${self.chr_banks - 1:02X}",
+            "RF_CHR": """    bsr.w   chr_fix
+    move.l  chr_regs,d0         ; CHR banks changed: everything again
+    cmp.l   chr_old,d0
+    beq.s   .cb
+    move.l  d0,chr_old
+    st      chr_dirty
+.cb:
+    bsr.w   lat_pass""",
+        }
 
     # ------------------------------------------------------------------------
     def system(self):
         m = self.m
-        bank0 = m.prg_offset(0x8000) // 0x4000
+        bank0 = m.prg_offset(0x8000) // self.U
         mir = {"a": (0, 0, 0, 0), "b": (0x400,) * 4, "v": (0, 0x400, 0, 0x400),
                "h": (0, 0, 0x400, 0x400)}[m.mirroring]
         mmc1 = ""
@@ -202,7 +265,10 @@ class StSource:
             mmc1 = f"""    move.b  #$10,mmc1_shift
     move.b  #${m.control:02X},mmc1_ctrl"""
         chr_copy = ""
-        if not self.chr_ram:
+        if self.chr_banked:
+            chr_copy = """    move.b  #3,lat_start         ; MMC2 latches start on FE
+    bsr.w   chr_init"""
+        elif not self.chr_ram:
             chr_copy = """    lea     chr_rom,a0
     lea     chr,a1
     move.w  #$7FF,d0
@@ -328,7 +394,7 @@ ikbd_send:                      ; d0.b -> keyboard processor
     bsr.w   set_bank
     move.l  #$FD,d6"""
         else:
-            bank_start = f"    lea     prg+{bank0 * 0x4000},a3"
+            bank_start = f"    lea     prg+{bank0 * self.U},a3"
         return f"""; generated by nes2st (tools/st); do not edit
 ; ---------------------------------------------------------------------------
 ; start-up
@@ -562,9 +628,7 @@ hook_s0_clear:
 vram_ptr:
     cmpi.w  #$2000,d6
     bcc.s   .nt
-    lea     chr,a0
-    adda.w  d6,a0
-    rts
+@@VP_CHR@@
 .nt:
     cmpi.w  #$3F00,d6
     bcc.s   .pal
@@ -889,11 +953,11 @@ io_write:                       ; saves d5-d6; paths that use a0/a1 save them to
     bcs.w   .out
     cmpi.b  #$80,d6
     bcs.s   .dwram
-    cmpi.b  #$C0,d6
+    cmpi.b  #${self.fixed_start >> 8:02X},d6
     bcs.s   .dsw
-    subi.b  #$C0,d6
+    subi.b  #${self.fixed_start >> 8:02X},d6
     lsl.w   #8,d6
-    lea     prg+{self.fixed * 0x4000},a0
+    lea     prg+{self.fixed_off},a0
     adda.w  d6,a0
     bra.s   .dcopy
 .dsw:
@@ -939,14 +1003,14 @@ io_write:                       ; saves d5-d6; paths that use a0/a1 save them to
     # ------------------------------------------------------------------------
     def set_bank_code(self, nmask):
         if not self.bank_plan:
-            return f"""; set_bank: d6.b = 16 KB bank at $8000 -> a3, VARS
+            return f"""; set_bank: d6.b = bank at $8000 -> a3, VARS
 set_bank:
     andi.w  #{nmask},d6
     move.b  d6,cur_bank
     move.b  d6,0(a6)
     ext.l   d6
     lsl.l   #8,d6
-    lsl.l   #6,d6
+    lsl.l   #{self.shift - 8},d6
     lea     prg,a3
     adda.l  d6,a3
     rts"""
@@ -954,7 +1018,7 @@ set_bank:
         nslots = self.bank_plan["slots"]
         tab = "\n".join(f"    dc.l    bank{b}" for b in range(self.prg_banks))
         flags = _dc("b", [1 if b in cold else 0 for b in range(self.prg_banks)])
-        return f"""; set_bank: d6.b = 16 KB bank at $8000 -> a3, VARS. Banks the game
+        return f"""; set_bank: d6.b = bank at $8000 -> a3, VARS. Banks the game
 ; rarely uses are kept packed (tools/st/lz.py) and unpacked into one of
 ; {nslots} slots when mapped, the slot used longest ago going first.
 set_bank:
@@ -1013,15 +1077,15 @@ set_bank:
     move.w  slot_clock,0(a1,d1.w)
     move.w  d0,d1
     ext.l   d1
-    moveq   #14,d2
+    moveq   #{self.shift},d2
     lsl.l   d2,d1
     lea     slots,a3
     adda.l  d1,a3
     rts
 
-; lz_unpack: a0 = packed bank, a1 = where to (16384 bytes)
+; lz_unpack: a0 = packed bank, a1 = where to ({self.U} bytes)
 lz_unpack:
-    move.w  #$4000,d2
+    move.w  #${self.U:04X},d2
 .tok:
     moveq   #0,d0
     move.b  (a0)+,d0
@@ -1066,6 +1130,166 @@ bank_tab:
 bank_cold:
 {flags}
     even"""
+
+    def chr_bank_code(self):
+        if not self.chr_banked:
+            return ""
+        n = self.chr_banks
+        cold = set(self.chr_plan["cold"]) if self.chr_plan else set()
+        nslots = self.chr_plan["slots"] if self.chr_plan else 0
+        src = "\n".join(f"    dc.l    chrbank{b}" for b in range(n))
+        flags = _dc("b", [1 if b in cold else 0 for b in range(n)])
+        fix = f"""
+; chr_fix: the 4 KB banks the CHR registers pick, unpacked if they are kept
+; packed (into one of {nslots} slots, the one used longest ago that no
+; register needs going first)
+chr_fix:
+    movem.l d0-d5/a0-a2,-(sp)
+    addq.w  #1,cclock
+    moveq   #3,d4
+.reg:
+    lea     chr_regs,a0
+    moveq   #0,d0
+    move.b  0(a0,d4.w),d0
+    andi.w  #${n - 1:02X},d0
+    lea     chr_cold,a0
+    tst.b   0(a0,d0.w)
+    beq.w   .next
+    lea     cslot_bank,a0       ; in a slot already?
+    moveq   #{nslots - 1},d1
+.find:
+    cmp.b   0(a0,d1.w),d0
+    beq.w   .have
+    dbra    d1,.find
+    moveq   #-1,d1              ; no: the oldest slot no register uses
+    move.w  #$7FFF,d2
+    moveq   #{nslots - 1},d3
+.old:
+    moveq   #0,d5
+    move.b  0(a0,d3.w),d5
+    lea     chr_regs,a1
+    cmp.b   (a1),d5
+    beq.s   .busy
+    cmp.b   1(a1),d5
+    beq.s   .busy
+    cmp.b   2(a1),d5
+    beq.s   .busy
+    cmp.b   3(a1),d5
+    beq.s   .busy
+    move.w  d3,d5
+    add.w   d5,d5
+    lea     cslot_age,a1
+    cmp.w   0(a1,d5.w),d2
+    bls.s   .busy
+    move.w  0(a1,d5.w),d2
+    move.w  d3,d1
+.busy:
+    dbra    d3,.old
+    moveq   #0,d5
+    move.b  0(a0,d1.w),d5       ; its old bank is packed again
+    cmpi.b  #$FF,d5
+    beq.s   .free
+    lsl.w   #2,d5
+    lea     chr_tab,a1
+    clr.l   0(a1,d5.w)
+.free:
+    move.b  d0,0(a0,d1.w)
+    move.w  d1,d5
+    mulu    #4096,d5
+    lea     cslots,a2
+    adda.l  d5,a2               ; the slot
+    move.w  d0,d5
+    lsl.w   #2,d5
+    lea     chr_tab,a1
+    move.l  a2,0(a1,d5.w)
+    lea     chr_src,a1
+    movea.l 0(a1,d5.w),a0
+    movea.l a2,a1
+    movem.l d0-d1/d4,-(sp)
+    move.w  #4096,d2
+    bsr.w   lz_unp
+    movem.l (sp)+,d0-d1/d4
+.have:
+    add.w   d1,d1
+    lea     cslot_age,a0
+    move.w  cclock,0(a0,d1.w)
+.next:
+    dbra    d4,.reg
+    movem.l (sp)+,d0-d5/a0-a2
+    rts
+""" if nslots else """
+chr_fix:
+    rts
+"""
+        return CHR_BANK_CODE + f"""
+; chr_init: chr_tab = where each 4 KB CHR bank is (0: packed, not in a slot)
+chr_init:
+    lea     chr_src,a0
+    lea     chr_cold,a1
+    lea     chr_tab,a2
+    moveq   #{n - 1},d0
+.i:
+    move.l  (a0)+,d1
+    tst.b   (a1)+
+    beq.s   .r
+    moveq   #0,d1
+.r:
+    move.l  d1,(a2)+
+    dbra    d0,.i
+    lea     cslot_bank,a0
+    moveq   #15,d0
+.c:
+    st      (a0)+
+    dbra    d0,.c
+    rts
+{fix}
+chr_src:
+{src}
+chr_cold:
+{flags}
+    even
+
+; lz_unp: a0 = packed data, a1 = where to, d2.w = bytes it unpacks to
+lz_unp:
+.tok:
+    moveq   #0,d0
+    move.b  (a0)+,d0
+    bmi.s   .copy
+    sub.w   d0,d2
+    subq.w  #1,d2
+.lit:
+    move.b  (a0)+,(a1)+
+    dbra    d0,.lit
+    tst.w   d2
+    bgt.s   .tok
+    rts
+.copy:
+    moveq   #0,d1
+    cmpi.b  #$C0,d0
+    bcc.s   .far
+    andi.w  #$3F,d0
+    addq.w  #1,d0               ; length - 1
+    move.b  (a0)+,d1
+    bra.s   .go
+.far:
+    andi.w  #$3F,d0
+    addq.w  #2,d0
+    move.b  (a0)+,d1
+    lsl.w   #8,d1
+    move.b  (a0)+,d1
+.go:
+    addq.l  #1,d1
+    move.l  a1,a2
+    suba.l  d1,a2
+    sub.w   d0,d2
+    subq.w  #1,d2
+.cp:
+    move.b  (a2)+,(a1)+
+    dbra    d0,.cp
+    tst.w   d2
+    bgt.s   .tok
+    rts
+"""
 
     def mapper_code(self):
         nmask = self.prg_banks - 1
@@ -1223,6 +1447,8 @@ mmc1_apply:
     movem.l (sp)+,d5-d6
     rts
 """
+        elif self.mapper == 9:
+            body = MMC2_WRITE
         else:   # NROM, CNROM (CHR banks are not handled)
             body = """mapper_write:
     movem.l (sp)+,a0-a1
@@ -1447,6 +1673,7 @@ render_frame:
     bsr.w   build_palette
 .pal:
     bsr.w   frame_params
+@@RF_CHR@@
     ; what moved: above the split, below it, or everything (then every
     ; line of that part is drawn again)
     sf      full_a
@@ -1892,6 +2119,7 @@ region_h:
     cmp.w   rg_key,d0
     beq.s   .same
     move.w  d0,rg_key
+    move.w  hs_y,kh_y
     bsr.w   row_khi
     movem.l a2,-(sp)
     move.w  rg_col0,d6
@@ -2044,7 +2272,7 @@ row_khi:
     and.b   rg_ctrl,d0
     lsl.w   #3,d0
     or.w    d0,d1
-    swap    d1
+@@KHI_LAT@@    swap    d1
     clr.w   d1
     move.l  d1,rg_khi
     rts
@@ -2448,6 +2676,7 @@ bg_region:
     beq.w   .known
     move.w  d0,rg_key           ; a new tile row
     sf      rg_built
+    move.w  rg_y,kh_y
     bsr.w   row_khi
     moveq   #0,d1               ; its tiles written this frame, on show
     move.w  d4,d0
@@ -2592,11 +2821,7 @@ build_some:
     adda.w  d0,a3
     lea     nt_map,a1
     lea     ntram,a4
-    lea     chr,a2
-    btst    #4,rg_ctrl
-    beq.s   .b0
-    lea     $1000(a2),a2
-.b0:
+@@BS_BASE@@
     move.w  d4,d0
     lsr.w   #5,d0
     andi.w  #31,d0              ; coarse y
@@ -2613,7 +2838,7 @@ build_some:
     eori.w  #1,d2
 .x:
     cmpi.w  #30,d0
-    bcc.s   .blank
+    bcc.w   .blank
     move.w  d0,d3
     lsl.w   #5,d3               ; cy*32
     move.w  d0,d5
@@ -2633,8 +2858,7 @@ build_some:
     add.w   d1,d0
     moveq   #0,d4
     move.b  0(a0,d0.w),d4       ; tile
-    lsl.w   #4,d4
-    lea     0(a2,d4.w),a5
+@@BS_TILE@@
     move.l  a5,(a3)+
     move.w  d1,d0
     lsr.w   #2,d0
@@ -2656,7 +2880,7 @@ build_some:
     dbra    d7,.lp
     rts
 .blank:                         ; rows 30 and 31 (attribute bytes): tile 0
-    move.l  a2,(a3)+
+    move.l  @@BS_BLANK@@,(a3)+
     clr.w   (a3)+
     dbra    d7,.blank
     rts
@@ -2982,7 +3206,7 @@ draw_sprites:
 .pt:
     lsl.w   #4,d2
     add.w   d2,d5
-    bsr.w   sc_get              ; a0: its lines
+@@SPR_PAGE@@    bsr.w   sc_get              ; a0: its lines
     lea     rowtab,a4           ; line offsets: 8 or 16 high, flipped or not
     moveq   #0,d5
     cmpi.w  #16,d6
@@ -3081,7 +3305,7 @@ sc_get:
     bne.s   .k8
     ori.b   #$80,d2
 .k8:
-    move.w  d2,d0               ; which entry: a hash of all that
+@@SC_KB@@    move.w  d2,d0               ; which entry: a hash of all that
     lsr.b   #3,d0
     eor.b   d2,d0
     move.w  d5,d1
@@ -3105,8 +3329,7 @@ sc_get:
     beq.w   .hit
     move.l  d2,(a2)
     swap    d2
-    lea     chr,a2
-    adda.w  d5,a2
+@@SC_SRC@@
     moveq   #3,d0
     and.b   d3,d0
     mulu    #12,d0
@@ -3652,3 +3875,439 @@ ym_silence:
 
 def sprite_bss():
     return [("sp_oam", 4), ("sp_line", 4), ("sp_par", 32), ("sp_n", 2)]
+
+
+MMC2_WRITE = """mapper_write:
+    move.w  d6,d5
+    rol.w   #4,d5
+    andi.w  #$F,d5
+    cmpi.b  #$A,d5
+    bcs.s   .out
+    beq.s   .prg
+    cmpi.b  #$F,d5
+    beq.s   .mir
+    subi.b  #$B,d5              ; CHR: $B000 FD/0, $C000 FE/0, $D000 FD/1, $E000 FE/1
+    andi.b  #$1F,d7
+    lea     chr_regs,a0
+    move.b  d7,0(a0,d5.w)
+    bra.s   .out
+.prg:
+    move.b  d7,d6
+    andi.b  #$0F,d6
+    bsr.w   set_bank
+    bra.s   .out
+.mir:
+    moveq   #2,d6
+    btst    #0,d7
+    beq.s   .v
+    moveq   #3,d6
+.v:
+    bsr.w   set_mirroring
+.out:
+    movem.l (sp)+,a0-a1
+    movem.l (sp)+,d5-d6
+    rts
+"""
+
+CHR_BANK_CODE = """
+; ---------------------------------------------------------------------------
+; CHR ROM banks (MMC2): chr_regs = the 4 KB banks for $0000 (FD, FE) and
+; $1000 (FD, FE); which one shows depends on a latch per half that the PPU
+; flips when it fetches tile $FD or $FE. lat_line holds the latches at the
+; start of every NES line of this frame (bit 0: $0000 half on FE, bit 1:
+; $1000 half), worked out by lat_pass from the nametables and the sprites.
+; ---------------------------------------------------------------------------
+
+; half_base: d0.w = half (0/1), d1.b = latch bits -> a1 = that half's 4 KB
+; bank, d0.w = its number. Uses d0, d1, a1.
+half_base:
+    btst    d0,d1
+    sne     d1
+    andi.w  #1,d1
+    add.w   d0,d0
+    add.w   d1,d0
+    lea     chr_regs,a1
+    move.b  0(a1,d0.w),d0
+    andi.w  #@@CHR_MASK@@,d0
+    move.w  d0,d1
+    lsl.w   #2,d1
+    lea     chr_tab,a1
+    movea.l 0(a1,d1.w),a1       ; (chr_fix made sure it is unpacked)
+    rts
+
+; chr_ptr: d6.w = PPU address below $2000 -> a0 = its byte (the latches at
+; the start of the frame)
+chr_ptr:
+    bsr.w   chr_fix
+    movem.l d0-d1/a1,-(sp)
+    move.w  d6,d0
+    rol.w   #4,d0
+    andi.w  #1,d0
+    move.b  lat_start,d1
+    bsr.w   half_base
+    move.w  d6,d0
+    andi.w  #$0FFF,d0
+    lea     0(a1,d0.w),a0
+    movem.l (sp)+,d0-d1/a1
+    rts
+
+; bg_pages: the background half's four 1 KB pages for the tile row the
+; line kh_y starts, into bg_pg
+bg_pages:
+    movem.l d0-d1/a0-a1,-(sp)
+    move.w  kh_y,d0
+    lea     lat_line,a0
+    move.b  0(a0,d0.w),d1
+    move.b  d1,bg_lst
+    bra.s   bg_fill
+; bg_latch: d4.b = tile $FD or $FE just fetched by the background: flip its
+; half's latch; the tiles after it use the other bank
+bg_latch:
+    movem.l d0-d1/a0-a1,-(sp)
+    moveq   #0,d0
+    btst    #4,rg_ctrl
+    beq.s   .h
+    moveq   #1,d0
+.h:
+    move.b  bg_lst,d1
+    bclr    d0,d1
+    cmpi.b  #$FE,d4
+    bne.s   .fd
+    bset    d0,d1
+.fd:
+    move.b  d1,bg_lst
+bg_fill:
+    moveq   #0,d0
+    btst    #4,rg_ctrl
+    beq.s   .h
+    moveq   #1,d0
+.h:
+    bsr.w   half_base
+    lea     bg_pg,a0
+    move.l  a1,(a0)+
+    lea     1024(a1),a1
+    move.l  a1,(a0)+
+    lea     1024(a1),a1
+    move.l  a1,(a0)+
+    lea     1024(a1),a1
+    move.l  a1,(a0)+
+    movem.l (sp)+,d0-d1/a0-a1
+    rts
+
+; spr_page: d5.w = pattern offset ($0000-$1FFF), a0 = the sprite's OAM
+; entry -> sc_ptr = its pattern bytes, sc_kb = the bank (for the cache key)
+spr_page:
+    movem.l d0-d1/a1,-(sp)
+    moveq   #0,d0
+    move.b  (a0),d0
+    addq.w  #1,d0
+    cmpi.w  #239,d0
+    bls.s   .y
+    move.w  #239,d0
+.y:
+    lea     lat_line,a1
+    move.b  0(a1,d0.w),d1
+    move.w  d5,d0
+    rol.w   #4,d0
+    andi.w  #1,d0
+    bsr.w   half_base
+    move.w  d0,sc_kb
+    move.w  d5,d0
+    andi.w  #$0FFF,d0
+    adda.w  d0,a1
+    move.l  a1,sc_ptr
+    movem.l (sp)+,d0-d1/a1
+    rts
+
+; lat_pass: the latches at the start of every line of this frame
+; (lat_line), from the tiles $FD/$FE the background fetches and the
+; sprites with them; lat_start carries the state from frame to frame
+lat_pass:
+    movem.l d0-d7/a0-a6,-(sp)
+    bsr.w   spr_trig            ; a0: the sprite events, by line
+    moveq   #0,d7
+    move.b  lat_start,d7
+    lea     cur_par,a4
+    move.w  4(a4),d4            ; v at the top
+    move.b  7(a4),d3            ; pattern table bit
+    move.w  #240,d5             ; where the split is (none: 240)
+    tst.b   1(a4)
+    beq.s   .nsp
+    move.w  2(a4),d5
+.nsp:
+    lea     lat_line,a3
+    moveq   #0,d1
+.row:                           ; the first line of a tile row (or of the part)
+    cmp.w   d5,d1
+    bne.s   .ns
+    move.w  8(a4),d4            ; below the split
+    move.b  11(a4),d3
+    move.w  #240,d5
+.ns:
+    moveq   #0,d6
+    tst.b   (a4)                ; background off: no fetches
+    beq.s   .first
+    movem.l d1/d3/d5/a0/a3-a4,-(sp)
+    bsr.w   row_trig
+    movem.l (sp)+,d1/d3/d5/a0/a3-a4
+.first:
+    move.b  d7,0(a3,d1.w)
+    tst.b   d6
+    beq.s   .se
+    moveq   #1,d0               ; the half the background uses
+    tst.b   d3
+    bne.s   .h1
+    move.w  d4,d0               ; $0000: only $0FD8/$0FE8, the tile's first line
+    andi.w  #$7000,d0
+    bne.s   .se
+    moveq   #0,d0
+.h1:
+    bclr    d0,d7
+    cmpi.b  #$FE,d6
+    bne.s   .se
+    bset    d0,d7
+.se:
+    cmp.w   (a0),d1             ; sprite events on this line
+    bne.s   .nx
+    move.b  2(a0),d2
+    bclr    d2,d7
+    tst.b   3(a0)
+    beq.s   .se1
+    bset    d2,d7
+.se1:
+    addq.l  #4,a0
+    bra.s   .se
+.nx:
+    move.w  d4,d0               ; the rest of the tile row
+    rol.w   #4,d0
+    andi.w  #7,d0
+    moveq   #7,d2
+    sub.w   d0,d2               ; lines left in it
+    ori.w   #$7000,d4
+    addq.w  #1,d1
+    bra.s   .lc
+.ln:
+    move.b  d7,0(a3,d1.w)
+.se2:
+    cmp.w   (a0),d1
+    bne.s   .nx2
+    move.b  2(a0),d0
+    bclr    d0,d7
+    tst.b   3(a0)
+    beq.s   .se3
+    bset    d0,d7
+.se3:
+    addq.l  #4,a0
+    bra.s   .se2
+.nx2:
+    addq.w  #1,d1
+.lc:
+    cmpi.w  #240,d1
+    bcc.s   .end
+    cmp.w   d5,d1               ; the split: a new part
+    beq.w   .row
+    dbra    d2,.ln
+    bsr.w   inc_y               ; (v is on the row's last line)
+    bra.w   .row
+.end:
+    move.b  d7,lat_start
+    lea     lat_line,a0         ; the sprites take their banks from these:
+    lea     lat_old,a1          ; when they change, the sprite cache goes
+    moveq   #59,d0
+    moveq   #0,d1
+.cmp:
+    move.l  (a0)+,d2
+    cmp.l   (a1),d2
+    beq.s   .cs
+    moveq   #1,d1
+    move.l  d2,(a1)
+.cs:
+    addq.l  #4,a1
+    dbra    d0,.cmp
+    tst.w   d1
+    beq.s   .same
+    addq.w  #1,chr_gen
+.same:
+    movem.l (sp)+,d0-d7/a0-a6
+    rts
+
+; row_trig: d4 = v -> d6.b = the last tile $FD/$FE among the 33 the line
+; fetches (0: none). Kept per nametable row in rt_cache (valid + coarse x,
+; the next page, the answer) until a tile of the row is written.
+; Uses d0-d3, d5, a0-a2, a5.
+row_trig:
+    moveq   #0,d6
+    move.w  d4,d0
+    lsr.w   #5,d0
+    andi.w  #31,d0              ; coarse y
+    cmpi.w  #30,d0
+    bcc.w   .r
+    move.w  d4,d2
+    lsr.w   #8,d2
+    lsr.w   #1,d2
+    andi.w  #6,d2               ; nametable * 2
+    lea     nt_map,a0
+    move.w  0(a0,d2.w),d1       ; this page: 0 or $400
+    eori.w  #2,d2
+    move.w  0(a0,d2.w),d3       ; the next one
+    lea     rowdirty,a1
+    move.w  d0,d2
+    lsl.w   #2,d2               ; row * 4
+    move.w  d1,d5
+    lsr.w   #3,d5
+    add.w   d2,d5
+    move.l  0(a1,d5.w),d5
+    move.w  d3,a2
+    move.w  a2,d6
+    lsr.w   #3,d6
+    add.w   d2,d6
+    or.l    0(a1,d6.w),d5       ; written this frame?
+    moveq   #0,d6
+    lea     rt_cache,a1
+    move.w  d1,d2
+    lsr.w   #3,d2               ; page * 128
+    add.w   d0,d2
+    add.w   d0,d2
+    add.w   d0,d2
+    add.w   d0,d2               ; + row * 4
+    adda.w  d2,a1               ; this row's entry
+    moveq   #31,d2
+    and.w   d4,d2               ; coarse x
+    tst.l   d5
+    bne.s   .scan
+    move.b  (a1),d5
+    bpl.s   .scan               ; not worked out yet
+    andi.b  #31,d5
+    cmp.b   d2,d5
+    bne.s   .scan
+    move.w  d3,d5
+    lsr.w   #8,d5
+    cmp.b   1(a1),d5
+    bne.s   .scan
+    move.b  2(a1),d6
+    rts
+.scan:
+    move.b  d2,(a1)
+    ori.b   #$80,(a1)
+    move.w  d3,d5
+    lsr.w   #8,d5
+    move.b  d5,1(a1)
+    lsl.w   #5,d0
+    move.l  a1,-(sp)
+    lea     ntram,a1
+    lea     0(a1,d1.w),a2
+    adda.w  d0,a2               ; this row
+    lea     0(a1,d3.w),a5
+    adda.w  d0,a5               ; the same row of the next one
+    moveq   #32,d0
+.t:
+    move.b  0(a2,d2.w),d1
+    cmpi.b  #$FD,d1
+    bcs.s   .n
+    cmpi.b  #$FF,d1
+    beq.s   .n
+    move.b  d1,d6
+.n:
+    addq.w  #1,d2
+    cmpi.w  #32,d2
+    bne.s   .wr
+    moveq   #0,d2
+    move.l  a2,a1               ; on into the next nametable
+    move.l  a5,a2
+    move.l  a1,a5
+.wr:
+    dbra    d0,.t
+    move.l  (sp)+,a1
+    move.b  d6,2(a1)
+.r:
+    rts
+
+; spr_trig: the sprites whose patterns are $FD/$FE, as (line, latch bit,
+; FE?) in strig, by line (OAM order within a line), ended by line $7FFF.
+; Returns a0 = strig.
+spr_trig:
+    lea     strig,a1
+    btst    #4,top_mask
+    beq.w   .r
+    lea     oam,a0
+    moveq   #63,d7
+.sp:
+    moveq   #0,d0
+    move.b  (a0),d0
+    addq.w  #1,d0               ; top line
+    move.b  1(a0),d1
+    btst    #5,top_ctrl
+    beq.s   .s8
+    moveq   #1,d2               ; 8 x 16: the half from bit 0
+    and.b   d1,d2
+    andi.b  #$FE,d1
+    cmpi.b  #$FC,d1
+    bne.s   .fe
+    addq.w  #8,d0               ; $FD is its lower tile
+    moveq   #0,d3
+    bra.s   .add
+.fe:
+    cmpi.b  #$FE,d1
+    bne.s   .n
+    moveq   #1,d3
+    bra.s   .add
+.s8:
+    moveq   #0,d2
+    btst    #3,top_ctrl
+    beq.s   .h
+    moveq   #1,d2
+.h:
+    cmpi.b  #$FD,d1
+    bcs.s   .n
+    cmpi.b  #$FF,d1
+    beq.s   .n
+    moveq   #0,d3
+    cmpi.b  #$FE,d1
+    bne.s   .add
+    moveq   #1,d3
+.add:
+    move.l  a1,a2               ; in line order: move the later ones up
+.mv:
+    cmpa.l  #strig,a2
+    beq.s   .put
+    cmp.w   -4(a2),d0
+    bge.s   .put
+    move.l  -4(a2),(a2)
+    subq.l  #4,a2
+    bra.s   .mv
+.put:
+    move.w  d0,(a2)+
+    move.b  d2,(a2)+
+    move.b  d3,(a2)+
+    addq.l  #4,a1
+.n:
+    addq.l  #4,a0
+    dbra    d7,.sp
+.r:
+    move.w  #$7FFF,(a1)
+    lea     strig,a0
+    rts
+"""
+
+
+# the code at the @@...@@ marks when the CHR is RAM or one 8 KB ROM bank
+CHR_MARKS_PLAIN = {
+    "BS_BASE": """    lea     chr,a2
+    btst    #4,rg_ctrl
+    beq.s   .b0
+    lea     $1000(a2),a2
+.b0:""",
+    "BS_TILE": """    lsl.w   #4,d4
+    lea     0(a2,d4.w),a5""",
+    "BS_BLANK": "a2",
+    "KHI_LAT": "",
+    "SPR_PAGE": "",
+    "SC_KB": "",
+    "SC_SRC": """    lea     chr,a2
+    adda.w  d5,a2""",
+    "VP_CHR": """    lea     chr,a0
+    adda.w  d6,a0
+    rts""",
+    "RF_CHR": "",
+    "CHR_MASK": "$1F",
+}

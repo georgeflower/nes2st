@@ -1,7 +1,8 @@
 """Builds a code map from a ROM plus one or more traces.
 
 Locations are (region, addr) tuples internally, written "b3:C000" in JSON
-and "b3_C000" as labels. region is "b<N>" (16 KB PRG bank), "ram" or "wram".
+and "b3_C000" as labels. region is "b<N>" (PRG bank N in the mapper's switching unit: 16 KB, or 8 KB
+for MMC2/MMC3), "ram" or "wram".
 """
 
 from collections import defaultdict
@@ -104,7 +105,8 @@ class Analysis:
         if trace and trace["rom"]["sha1"] != self.cart.sha1:
             raise ValueError("trace is from a different ROM")
         self.trace = trace or {}
-        self.banks = self.cart.prg_banks
+        self.U = self.nes.mapper.bank_size          # bank unit, 16 or 8 KB
+        self.banks = len(self.cart.prg) // self.U
         self.instrs = {}           # loc -> Instr
         self.problems = defaultdict(list)
         self.unresolved = []       # (site, target addr, why)
@@ -117,7 +119,7 @@ class Analysis:
         self.inferred = []         # (site, target loc) resolved from LDA #n / JSR switch
         self.bank_check = (0, 0, [])  # agree, disagree, examples
         self.idle_loops = []
-        self.power_on_bank = self.nes.mapper.prg_offset(0x8000) // 0x4000
+        self.power_on_bank = self.nes.mapper.prg_offset(0x8000) // self.U
         self.site_banks = {}       # site -> target locs worked out from the bank in effect
         self.bank_choice = {}      # site -> banks it can be called under (runtime choice)
         self.bank_states = {}      # fixed-bank/RAM loc -> set of banks mapped at $8000
@@ -135,7 +137,8 @@ class Analysis:
 
     # -- banking -----------------------------------------------------------
     def _window_banks(self):
-        """Which bank sits in each 16 KB window for good (None = switched)."""
+        """Which bank sits in each window (16 or 8 KB) for good (None =
+        switched)."""
         m = self.cart.mapper
         last = self.banks - 1
         self.pair32 = m == 7  # 32 KB switching
@@ -146,6 +149,10 @@ class Analysis:
             fixed[0xC000] = last
         elif m == 1:
             fixed[0xC000] = last  # MMC1 mode 3, the usual power-on setup
+        elif m == 9:              # MMC2: $8000 switched, the last three at $A000
+            fixed = {0x8000: None, 0xA000: last - 2, 0xC000: last - 1, 0xE000: last}
+        elif m == 4:              # MMC3, mode 0: $8000 and $A000 switched
+            fixed = {0x8000: None, 0xA000: None, 0xC000: last - 1, 0xE000: last}
         ex = self.trace.get("executed", {})
         seen = defaultdict(set)
         for region, addrs in ex.items():
@@ -160,6 +167,23 @@ class Analysis:
                 f"MMC1 runs code from several banks at $C000 "
                 f"({sorted(seen[0xC000])}); treating it as 32 KB switching")
         self.fixed = fixed
+        self.switched = [w for w, b in sorted(fixed.items()) if b is None]
+        # the fixed windows from the last switched one up: one run of PRG
+        # (fixed_start = its CPU address, fixed_off = its PRG offset)
+        # ($8000 itself always goes through the bank pointer, fixed or not)
+        top = max(self.switched + [0x8000]) + self.U
+        self.fixed_start = top
+        self.fixed_off = (fixed[top] * self.U) if top < 0x10000 and fixed[top] is not None else 0
+        for w in range(top, 0x10000, self.U):
+            if fixed.get(w) is None or fixed[w] * self.U != self.fixed_off + (w - top):
+                self.fixed_start = None     # (not one run of PRG: not supported)
+
+    def win_of(self, addr):
+        """The window (its CPU address) addr is in."""
+        return 0x8000 + ((addr - 0x8000) // self.U) * self.U
+
+    def is_switched(self, addr):
+        return addr >= 0x8000 and self.fixed[self.win_of(addr)] is None
 
     def resolve(self, src, addr):
         """Location for a CPU address seen from code at src, or None."""
@@ -169,10 +193,10 @@ class Analysis:
             return ("wram", addr)
         if addr < 0x8000:
             return None
-        win = 0xC000 if addr >= 0xC000 else 0x8000
+        win = self.win_of(addr)
         if src[0].startswith("b"):
             sb = int(src[0][1:])
-            if (src[1] >= 0xC000) == (win == 0xC000):
+            if self.win_of(src[1]) == win:
                 return (src[0], addr)
             if self.fixed[win] is not None:
                 return (f"b{self.fixed[win]}", addr)
@@ -185,7 +209,7 @@ class Analysis:
 
     def rom_byte(self, loc, i=0):
         bank = int(loc[0][1:])
-        off = bank * 0x4000 + ((loc[1] + i) & 0x3FFF)
+        off = bank * self.U + ((loc[1] + i) & (self.U - 1))
         return self.cart.prg[off]
 
     # -- decoding ----------------------------------------------------------
@@ -197,7 +221,7 @@ class Analysis:
             if TABLE[op] is None:
                 return None
             n = MODE_LEN[TABLE[op][1]]
-            if (loc[1] & 0x3FFF) + n > 0x4000:
+            if (loc[1] & (self.U - 1)) + n > self.U:
                 return None  # runs off the end of the bank
             raw = bytes(self.rom_byte(loc, i) for i in range(n))
         else:
@@ -220,7 +244,7 @@ class Analysis:
         for vec, name in ((0xFFFA, "nmi"), (0xFFFC, "reset"), (0xFFFE, "irq")):
             off = self.nes.mapper.prg_offset(vec)
             addr = self.cart.prg[off] | (self.cart.prg[off + 1] << 8)
-            loc = self.resolve((f"b{off // 0x4000}", vec), addr)
+            loc = self.resolve((f"b{off // self.U}", vec), addr)
             if loc:
                 seeds.append((loc, name))
         for kind, locs in tr.get("interrupts", {}).items():
@@ -497,7 +521,7 @@ class Analysis:
         entries, pos = [], start
         targets = set()
         for _ in range(256):
-            if pos[1] & 0x3FFF > 0x3FFE:
+            if pos[1] & (self.U - 1) > self.U - 2:
                 break
             if pos in targets:
                 break
@@ -577,13 +601,11 @@ class Analysis:
             return self.instrs[loc]
         if not loc[0].startswith("b") or loc[1] < 0x8000:
             return None
-        if (loc[1] & 0x3FFF) < 0 or (loc[1] - 0x8000) < 0:
-            return None
         op = self.rom_byte(loc)
         if TABLE[op] is None:
             return None
         n = MODE_LEN[TABLE[op][1]]
-        if (loc[1] & 0x3FFF) + n > 0x4000:
+        if (loc[1] & (self.U - 1)) + n > self.U:
             return None
         return Instr(loc, bytes(self.rom_byte(loc, i) for i in range(n)))
 
@@ -595,7 +617,7 @@ class Analysis:
                 return self.instrs[cand]
         for k in (3, 2, 1):
             cand = (loc[0], loc[1] - k)
-            if (cand[1] & 0x3FFF) > (loc[1] & 0x3FFF):
+            if (cand[1] & (self.U - 1)) > (loc[1] & (self.U - 1)):
                 continue  # crossed the start of the bank
             i = self._peek(cand)
             if i is not None and i.length == k:
@@ -656,7 +678,7 @@ class Analysis:
                     if lda is not None and lda.mn == "LDA" and lda.mode == IMM:
                         return lda.operand % self.banks
                     return None
-                if not (0x8000 <= prev.operand < 0xC000):
+                if not self.is_switched(prev.operand):
                     # a fixed-bank routine may switch banks itself; the
                     # bank-in-effect pass handles what comes after it
                     return None
@@ -676,10 +698,9 @@ class Analysis:
             ins = self.instrs.get(site)
             if ins is None or len(targets) != 1 or not site[0].startswith("b"):
                 continue
-            win = 0xC000 if ins.operand >= 0xC000 else 0x8000
-            if ins.operand < 0x8000 or self.fixed[win] is not None:
+            if not self.is_switched(ins.operand):
                 continue
-            if (site[1] >= 0xC000) == (win == 0xC000):
+            if self.win_of(site[1]) == self.win_of(ins.operand):
                 continue  # same window as the caller
             bank = self._infer_bank(ins)
             if bank is None:
@@ -932,9 +953,9 @@ class Analysis:
         i = self.cart.prg.find(raw)
         if i < 0:
             return None
-        bank = i // 0x4000
-        win = 0xC000 if self.fixed[0xC000] == bank else 0x8000
-        return f"b{bank}:{win + (i & 0x3FFF):04X}"
+        bank = i // self.U
+        wins = [w for w, b in self.fixed.items() if b == bank] or self.switched or [0x8000]
+        return f"b{bank}:{wins[0] + (i & (self.U - 1)):04X}"
 
     def _overlaps(self):
         # RAM code is left out: the same RAM addresses hold different code at
@@ -1002,7 +1023,7 @@ class Analysis:
                 continue
             chain.append(nxt)
             tgt = self.resolve(nxt.loc, nxt.target()) if l[0].startswith("b") else (l[0], nxt.target())
-            if tgt != l:
+            if tgt != l and not (ins.operand == 0x2002 and self._ppu_setup_before(tgt, l)):
                 continue
             m = nxt.mn
             if ins.operand == 0x2002 and ins.mode == ABS:
@@ -1035,6 +1056,26 @@ class Analysis:
             else:
                 continue
             self.wait_locs.update(c.loc for c in chain)
+
+    def _ppu_setup_before(self, start, load):
+        """Code from start up to the $2002 load only loads constants and
+        writes them to $2000/$2001 (Punch-Out!! does that in its vblank
+        wait): going round again changes nothing, so it is a plain wait."""
+        if start is None or start[0] != load[0] or not 0 < load[1] - start[1] <= 16:
+            return False
+        loc = start
+        while loc != load:
+            i = self.instrs.get(loc)
+            if i is None:
+                return False
+            if i.mn in ("LDA", "LDX", "LDY") and i.mode == IMM:
+                pass
+            elif i.mn in ("STA", "STX", "STY") and i.mode == ABS and i.operand in (0x2000, 0x2001):
+                pass
+            else:
+                return False
+            loc = (loc[0], loc[1] + i.length)
+        return True
 
     # -- summary -----------------------------------------------------------
     def run(self):
@@ -1077,14 +1118,14 @@ class Analysis:
                 if l[0] != region:
                     continue
                 for i in range(ins.length):
-                    covered.add((l[1] + i) & 0x3FFF)
+                    covered.add((l[1] + i) & (self.U - 1))
                 code_bytes += ins.length
                 if ins.traced:
                     traced_bytes += ins.length
             table_bytes = sum(2 * len(e) for s, e in self.jump_tables.items() if s[0] == region)
             out[region] = {"code_bytes": len(covered), "traced_bytes": traced_bytes,
                            "table_bytes": table_bytes,
-                           "other_bytes": 0x4000 - len(covered) - table_bytes}
+                           "other_bytes": self.U - len(covered) - table_bytes}
         return out
 
     def to_json(self):
@@ -1124,7 +1165,8 @@ class Analysis:
             "format": "nes2st-codemap",
             "version": 1,
             "rom": {"sha1": self.cart.sha1, "mapper": self.cart.mapper,
-                    "prg_banks_16k": self.banks},
+                    "prg_banks_16k": len(self.cart.prg) // 0x4000,
+                    "bank_kb": self.U // 1024, "banks": self.banks},
             "fixed_windows": {f"{k:04X}": (f"b{v}" if v is not None else None)
                               for k, v in self.fixed.items()},
             "banks": self.bank_stats(),
