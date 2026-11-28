@@ -992,6 +992,12 @@ class Analysis:
                 mask = nxt.operand
                 chain.append(nxt)
                 nxt = self.instrs.get((l[0], nxt.loc[1] + nxt.length))
+            elif (nxt is not None and nxt.mn == "CMP" and ins.mn == "LDA"
+                  and (nxt.mode == IMM or (nxt.mode in (ZP, ABS) and (
+                      nxt.operand < 0x2000 or 0x6000 <= nxt.operand < 0x8000)))):
+                mask = -1       # compared with a constant or another RAM byte
+                chain.append(nxt)
+                nxt = self.instrs.get((l[0], nxt.loc[1] + nxt.length))
             if nxt is None or nxt.mn not in BRANCHES:
                 continue
             chain.append(nxt)
@@ -1000,6 +1006,8 @@ class Analysis:
                 continue
             m = nxt.mn
             if ins.operand == 0x2002 and ins.mode == ABS:
+                if mask == -1:
+                    continue
                 if ins.mn == "BIT" and m in ("BVC", "BVS"):
                     kind = "sprite0"
                 elif m in ("BPL", "BMI") and mask in (None, 0x80):

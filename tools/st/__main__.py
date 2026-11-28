@@ -67,11 +67,12 @@ def check_run(rom, translated, args, log):
     from tools.tracer.__main__ import load_input
     log.info(f"Check: running a test build for {args.check} frames in Unicorn")
     prog = build_program(rom, log=log, top=args.top, test=True, translated=translated,
-                         split_delay=args.split_delay, hstep=args.hscroll_step)
+                         split_delay=args.split_delay, hstep=args.hscroll_step,
+                         region=args.region)
     h = StHarness(prog)
     events = []
     if args.check_input:
-        events, _ = load_input(args.check_input, args.check_input_offset, "pal", log)
+        events, _ = load_input(args.check_input, args.check_input_offset, args.region, log)
     os.makedirs(args.shots_dir, exist_ok=True)
     every = args.check_every or args.check
     prog_ = log.progress(args.check, "frames")
@@ -106,7 +107,7 @@ def buttons_from(args, log):
     from tools.tracer.__main__ import load_input
     events = []
     if args.check_input:
-        events, _ = load_input(args.check_input, args.check_input_offset, "pal", log)
+        events, _ = load_input(args.check_input, args.check_input_offset, args.region, log)
 
     def buttons(frame):
         held = 0
@@ -148,6 +149,9 @@ def main(argv=None):
                     help="while the picture moves sideways, round its scroll to 8 or 16 pixels: "
                          "16 moves whole bit-plane words, far faster, in steps (Zelda: 16; "
                          "default 1: exact)")
+    ap.add_argument("--region", choices=("pal", "ntsc"),
+                    help="the NES the game is for: pal runs the ST screen at 50 Hz, ntsc at "
+                         "60 Hz with NTSC sound pitches (default: the trace's region)")
     ap.add_argument("--shots-dir", default="shots")
     ap.add_argument("--autoplay", help="build the program to play this input script or .fm2 by "
                                        "itself (for profiling and showing bugs); the keys "
@@ -162,12 +166,15 @@ def main(argv=None):
     with open(args.rom, "rb") as f:
         rom = f.read()
     trace = load_traces(args.traces, log)
+    args.region = args.region or trace.get("region") or "pal"
+    log.info(f"Region: {args.region} ({'60' if args.region == 'ntsc' else '50'} Hz)")
     try:
         translated = translate(rom, trace, log)
         if args.compare:
             from .compare import compare_run
             ok, n, lines, h = compare_run(rom, translated, args.compare,
-                                          buttons_from(args, log), log, top=args.top)
+                                          buttons_from(args, log), log, top=args.top,
+                                          region=args.region)
             for line in lines:
                 print(line)
             os.makedirs(args.shots_dir, exist_ok=True)
@@ -179,10 +186,10 @@ def main(argv=None):
         autoplay = None
         if args.autoplay:
             from tools.tracer.__main__ import load_input
-            autoplay, _ = load_input(args.autoplay, 0, "pal", log)
+            autoplay, _ = load_input(args.autoplay, 0, args.region, log)
         prog = build_program(rom, log=log, top=args.top, translated=translated, autoplay=autoplay,
                              split_delay=args.split_delay, max_skip=args.max_skip,
-                             hstep=args.hscroll_step)
+                             hstep=args.hscroll_step, region=args.region)
     except BuildError as e:
         sys.exit(f"build failed: {e}")
     i = prog.info

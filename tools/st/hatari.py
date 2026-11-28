@@ -53,7 +53,7 @@ def group(name):
     return f"6502 code {m.group(1)}" if m else name
 
 
-def run(prg, sym, tos, start, end, shot=None, timeout=1200, extra=(), keep_dat=None):
+def run(prg, sym, tos, start, end, shot=None, timeout=1200, extra=(), keep_dat=None, memsize=0):
     syms = load_syms(sym)
     work = tempfile.mkdtemp(prefix="nes2st_hatari_")
     try:
@@ -68,7 +68,7 @@ def run(prg, sym, tos, start, end, shot=None, timeout=1200, extra=(), keep_dat=N
                  f"symbols {sym} TEXT\nprofile save {dat}\nm \"TEXT+${frames_off:x}\" 4\n" +
                  (f"screenshot {shot}\n" if shot else "") + "quit\n")
         env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
-        args = ["hatari", "--tos", tos, "--machine", "st", "--memsize", "0", "--sound", "off",
+        args = ["hatari", "--tos", tos, "--machine", "st", "--memsize", str(memsize), "--sound", "off",
                 "--fast-forward", "on", "--statusbar", "off", "--confirm-quit", "off",
                 "--harddrive", os.path.join(work, "hd"), "--parse", cmds] + list(extra)
         out = subprocess.run(args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -98,16 +98,21 @@ def main(argv=None):
     ap.add_argument("--shot", help="save a screenshot at the end")
     ap.add_argument("--top", type=int, default=30, help="routines to list")
     ap.add_argument("--save", help="keep Hatari's per-instruction profile in this file")
+    ap.add_argument("--hz", type=int, default=50, choices=(50, 60),
+                    help="the program's screen rate (60 for an NTSC game), for frames a second")
+    ap.add_argument("--memsize", type=int, default=0,
+                    help="Hatari's --memsize: 0 = 512 KB (default, like the author's ST), "
+                         "1 = 1 MB, 2 = 2 MB, 4 = 4 MB")
     args = ap.parse_args(argv)
     sym = args.sym or os.path.splitext(args.prg)[0] + ".sym"
     if not shutil.which("hatari"):
         sys.exit("hatari not found")
     counts, prof, out = run(args.prg, sym, args.tos, args.start, args.end, args.shot,
-                            keep_dat=args.save)
+                            keep_dat=args.save, memsize=args.memsize)
     vbls = args.end - args.start
     if len(counts) == 2:
         n = counts[1] - counts[0]
-        print(f"{n} NES frames in {vbls} VBLs: {50 * n / vbls:.1f} frames a second "
+        print(f"{n} NES frames in {vbls} VBLs: {args.hz * n / vbls:.1f} frames a second "
               f"({vbls / max(n, 1):.1f} VBLs a frame)")
     else:
         print("could not read the frame counter; Hatari said:")

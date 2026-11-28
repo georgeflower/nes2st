@@ -34,8 +34,12 @@ the title screen into play.
 
 Step 5 has started: the **ST builder** puts the translated game, a 68000
 PPU and a renderer into a real ST program on a floppy image. It draws the
-picture in software and is slow; the first aim is Zelda's title screen in
-Hatari.
+picture in software. Zelda plays at about 30-36 frames a second.
+
+Step 7, a second game, has started: Faxanadu (US, NTSC) builds and runs in
+Hatari at 60 Hz with no changes made for it, at 50-60 frames a second in the
+first town. It needs a 1 MB ST for now (464 KB once loaded: the whole 256 KB
+ROM goes in).
 
 ## Tracer
 
@@ -143,6 +147,21 @@ and RTS used as a jump go through a dispatch table. Return addresses live on
 the 68000 stack, except for JSRs whose return address the callee reads (jump
 tables after a JSR); those push it on the NES stack as the 6502 does.
 
+Stack tricks it knows (all found in Faxanadu, all worked out from the code
+and the traces, nothing per game):
+
+- `PHA`, `PHA`, `RTS` with the addresses from a table: a jump.
+- A far call: push a return address (two constants), push a target, `RTS`.
+  It becomes a call to the target followed by a jump to the return address;
+  the RTS that ends the target is then a plain return.
+- A JSR followed by data that the callee reads and skips (it pops the return
+  address and pushes one past the data): a call, then a jump to the code
+  after the data, where the traces saw it come back.
+- Waits for the NMI that compare RAM with RAM or a constant (`LDA $14`,
+  `CMP #2`, `BCC` back), or that go through a small function which only
+  reads: when the loop goes round, a frame passes (`hook_wait`; nothing in
+  the NMI handler itself).
+
 The output is also assembled once with a small built-in 68000 assembler
 (`tools/m68k/asm.py`) as a check; it covers the subset the translator writes.
 
@@ -208,7 +227,9 @@ What the program does on the ST:
 - Once a frame (when the game waits for the NMI) the frame that ended is
   drawn into the hidden one of two screens, which the shifter shows from
   the next VBL (the VBL interrupt sets its colours). Then the NMI handler
-  runs. 50 frames a second at most, like a PAL NES.
+  runs. 50 frames a second at most, like a PAL NES; an NTSC game (the
+  trace's region, or `--region ntsc`) gets a 60 Hz screen and NTSC sound
+  pitches.
 - Low resolution, the 256 NES pixels in the middle, NES lines 24 to 223
   (`--top` moves that window; the ST shows 200 of the 240 lines).
 - Colours: background palette p, colour c is ST colour p*4+c, so the bit
@@ -301,7 +322,9 @@ hard disk folder, and between VBL 600 and 900 uses Hatari's profiler: how
 many NES frames ran, and the cycles per routine (the builder writes a .sym
 file next to the program for this; translated 6502 code is added up per
 bank). `--shot pic.png` saves the screen at the end. The same .sym file
-loads in Hatari's debugger with `symbols ZELDA.sym TEXT`.
+loads in Hatari's debugger with `symbols ZELDA.sym TEXT`. `--memsize 1`
+gives the machine 1 MB (default 512 KB); `--hz 60` counts frames a second
+for a 60 Hz (NTSC) program.
 
 The pictures are checked in `tests/test_st.py`: a test ROM with fine and
 coarse scroll, a sprite 0 split and flipped sprites is drawn by the 68000
@@ -316,6 +339,7 @@ python -m tools.tracer run .\zelda.nes --frames 3000 --input .\play.txt --out z1
 python -m tools.analyzer .\zelda.nes z1.json --out-dir out
 python -m tools.bench .\zelda.nes z1.json --nmis 600 --input .\play.txt
 python -m tools.st .\zelda.nes all.json --split-delay 18 --hscroll-step 16
+python -m tools.st .\faxanadu.nes fax.json --split-delay 8 --top 16
 ```
 
 Button scripts made with `echo ... > play.txt` in Windows PowerShell are

@@ -42,6 +42,8 @@ HOOKS = [
     "hook_brk",       # BRK
     "io_mmc1_5",      # a0.w = address, d7.b = value: the five MMC1 serial writes of
                       # value, value>>1, ... value>>4 (STA/LSR A x4/STA)
+    "hook_wait",      # a loop that only reads RAM went round: let a frame pass,
+                      # unless this is the NMI handler (then nothing)
 ]
 
 KEY_RAM = 0x40

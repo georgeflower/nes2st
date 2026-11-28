@@ -101,14 +101,93 @@ class Translator:
             # the loop repeats while the branch is taken
             wait_set = nxt.mn in ("BVC", "BEQ")
             self.poll_hook[l] = "hook_s0_set" if wait_set else "hook_s0_clear"
-        self.idle_before = set()   # loads of a RAM flag the NMI changes: yield first
+        self.idle_before = set()   # loads of a RAM flag the NMI changes (loop starts)
+        self.idle_branch = set()   # their branches back: yield when the loop goes round
         self.idle_self = set()     # JMP/branch to itself
         for l in an.idle_loops:
             ins = an.instrs[l]
             if ins.mn == "JMP" or ins.mn in BRANCHES:
                 self.idle_self.add(l)
-            else:
-                self.idle_before.add(l)
+                continue
+            self.idle_before.add(l)
+            nxt = ins
+            for _ in range(3):
+                nxt = an.instrs.get((l[0], nxt.loc[1] + nxt.length))
+                if nxt is None:
+                    break
+                if nxt.mn in BRANCHES:
+                    self.idle_branch.add(nxt.loc)
+                    break
+        self.wait_branch = self._read_only_loops()
+
+    READ_ONLY = {"LDA", "LDX", "LDY", "CMP", "CPX", "CPY", "BIT", "AND", "ORA", "EOR",
+                 "ADC", "SBC", "TAX", "TAY", "TXA", "TYA", "CLC", "SEC", "NOP"}
+
+    def _pure(self, ins, lo, hi, depth):
+        """Could this instruction be part of a loop that only reads memory?"""
+        an = self.an
+        mn, m = ins.mn, ins.mode
+        if mn in ("ASL", "LSR", "ROL", "ROR"):
+            return m == ACC
+        if mn in self.READ_ONLY:
+            if m in (ZP, ABS, ZPX, ABSX, ABSY) and 0x2000 <= ins.operand < 0x6000:
+                return False        # I/O: polls are handled elsewhere
+            return True
+        if mn in BRANCHES:
+            return True             # where to: checked by the caller
+        if mn == "JSR" and depth == 0:
+            # a small function that only reads, then returns
+            l = (ins.loc[0], ins.operand) if not ins.loc[0].startswith("b") else \
+                an.resolve(ins.loc, ins.operand)
+            for _ in range(24):
+                f = an.instrs.get(l)
+                if f is None:
+                    return False
+                if f.mn == "RTS":
+                    return True
+                if not self._pure(f, None, None, 1):
+                    return False
+                l = (l[0], l[1] + f.length)
+            return False
+        return False
+
+    def _read_only_loops(self):
+        """Backward branches round a short loop that only reads memory (and
+        calls only functions that do the same): nothing in it can end the
+        loop but an interrupt changing RAM, so it waits for the NMI."""
+        an = self.an
+        out = set()
+        for l, ins in an.instrs.items():
+            if ins.mn not in BRANCHES or l in self.idle_branch:
+                continue
+            tgt = an.resolve(l, ins.target()) if l[0].startswith("b") else (l[0], ins.target())
+            if tgt is None or tgt[0] != l[0] or not (l[1] - 40 <= tgt[1] < l[1]):
+                continue
+            first = an.instrs.get(tgt)
+            if first is None or not (
+                    (first.mn in self.READ_ONLY and first.mode in (ZP, ABS, ZPX, ABSX, ABSY)
+                     and (first.operand < 0x2000 or 0x6000 <= first.operand < 0x8000))
+                    or first.mn == "JSR"):
+                continue        # each time round must start by reading memory again
+            loc, ok, reads = tgt, True, False
+            while loc != l:
+                i = an.instrs.get(loc)
+                if i is None or not self._pure(i, tgt[1], l[1], 0):
+                    ok = False
+                    break
+                if i.mn in BRANCHES and i is not ins:
+                    t2 = i.target()
+                    if not (tgt[1] <= t2 <= l[1] + ins.length):
+                        pass        # a way out of the loop: fine
+                if i.mode in (ZP, ABS, ZPX, ABSX, ABSY) and i.mn != "JSR":
+                    if i.operand < 0x2000 or 0x6000 <= i.operand < 0x8000:
+                        reads = True
+                if i.mn == "JSR":
+                    reads = True
+                loc = (loc[0], loc[1] + i.length)
+            if ok and reads:
+                out.add(l)
+        return out
 
     def _dispatch_set(self):
         an = self.an
@@ -403,8 +482,6 @@ class Translator:
         """Translate one instruction. Returns the CCR state after it: a dict
         of 6502 flag -> 68000 condition that is true when the flag is set."""
         mn, m = ins.mn, ins.mode
-        if ins.loc in self.idle_before:
-            self.o("jsr hook_idle")
         if mn in ("LDA", "LDX", "LDY"):
             r = REG[mn[2]]
             s = self.src(ins)
@@ -682,6 +759,13 @@ class Translator:
         if not when_set:
             cond = INVERT[cond]
         label = self.lbl(tgt)
+        if ins.loc in self.idle_branch or ins.loc in self.wait_branch:
+            # a wait for the NMI: when it goes round, let a frame pass first
+            self.o(f"b{INVERT[cond]}.s .nidl")
+            self.o("jsr hook_idle" if ins.loc in self.idle_branch else "jsr hook_wait")
+            self.o(f"bra.w {label}")
+            self.lines.append(".nidl:")
+            return
         if label in self.stubs:
             # the stubs sit after all the code, maybe out of branch range
             self.o(f"b{INVERT[cond]}.s .near")
@@ -723,6 +807,7 @@ class Translator:
     def emit_jsr(self, ins):
         ts = self._targets(ins)
         dropped = ins.loc in self.an.dropped
+        cont = None
         if dropped:
             # the callee reads (and drops) its return address: push it for real
             ret = (ins.loc[1] + 2) & 0xFFFF
@@ -731,6 +816,11 @@ class Translator:
             self.o(f"move.b #{h8(ret)},0(a2,d6.w)")
             self.o("subq.b #1,d6")
             how = "jmp"
+            cont = self.inline_return(ins)
+            if cont is not None:
+                # ...and pushes it back past data after the JSR: a call that
+                # comes back there
+                how = "jsr"
         else:
             self.o("subq.b #2,d6")
             how = "jsr"
@@ -743,25 +833,129 @@ class Translator:
                 self.warn(ins.loc, f"{ins.text()}: target bank unknown; chosen at run time")
             self.o(f"move.w #{h16(ins.operand)},d7")
             self.o(f"{how} dispatch")
+        if cont is not None:
+            self.o(f"jmp {self.lbl(cont)}")
+
+    def returns_to_far_call(self, loc):
+        """An RTS the traces saw go only to where far calls (far_call, and
+        JSRs with data after them, inline_return) come back: those are
+        translated as calls, so it is a plain return."""
+        conts = getattr(self, "_far_conts", None)
+        if conts is None:
+            conts = set()
+            for l in self.rts_trick:
+                ins = self.an.instrs.get(l)
+                ret = self.far_call(ins) if ins is not None else None
+                if ret is not None:
+                    conts.add(self.an.resolve(l, (ret + 1) & 0xFFFF) if l[0].startswith("b")
+                              else (l[0], (ret + 1) & 0xFFFF))
+            for l in self.an.dropped:      # JSRs translated as calls to code
+                ins = self.an.instrs.get(l)  # that pushes its own return
+                c = self.inline_return(ins) if ins is not None else None
+                if c is not None:
+                    conts.add(c)
+            self._far_conts = conts
+        ts = {parse_loc(t) for t in self.an.trace.get("rts_jumps", {}).get(fmt_loc(loc), ())}
+        return bool(ts) and ts <= conts
+
+    def inline_return(self, jsr):
+        """A JSR whose callee drops its return address but which the traces
+        saw come back a few bytes later (after data the callee reads): where."""
+        rets = getattr(self, "_rts_targets", None)
+        if rets is None:
+            rets = self._rts_targets = {parse_loc(t) for ts in self.an.trace.get("rts_jumps", {}).values()
+                                        for t in ts}
+        for k in range(0, 9):
+            c = (jsr.loc[0], (jsr.loc[1] + 3 + k) & 0xFFFF)
+            if c in rets and c in self.an.instrs:
+                return c
+        return None
+
+    def far_call(self, rts):
+        """The far-call idiom: push a return address (two constants), push a
+        target, RTS. Returns the return address pushed, or None."""
+        an = self.an
+        ends = getattr(self, "_ends", None)
+        if ends is None:
+            ends = self._ends = {(i.loc[0], i.loc[1] + i.length): i for i in an.instrs.values()}
+        pushes = []          # newest first: (PHA, the instruction before it)
+        cur = rts
+        for _ in range(24):
+            prev = ends.get(cur.loc)
+            if prev is None:
+                return None
+            if prev.mn in BRANCHES or prev.mn in ("JMP", "JSR", "RTS", "RTI", "PLA", "PLP",
+                                                  "TXS", "PHP", "BRK"):
+                return None
+            if prev.mn == "PHA":
+                pushes.append((prev, ends.get(prev.loc)))
+                if len(pushes) == 4:
+                    break
+            cur = prev
+        if len(pushes) != 4:
+            return None
+        (_, _), (_, _), (lo, lo_ld), (hi, hi_ld) = pushes
+        for ld in (lo_ld, hi_ld):
+            if ld is None or ld.mn != "LDA" or ld.mode != IMM:
+                return None
+        return (hi_ld.operand << 8) | lo_ld.operand
 
     def emit_rts(self, ins):
         an = self.an
-        if ins.loc in self.rts_trick:
+        ret = self.far_call(ins) if ins.loc in self.rts_trick else None
+        if ret is not None:
+            # call the pushed target; its RTS takes the pushed return address
+            self.o("addq.b #2,d6")
+            self.o("move.b 0(a2,d6.w),d7")
+            self.o("lsl.w #8,d7")
+            self.o("subq.b #1,d6")
+            self.o("move.b 0(a2,d6.w),d7")
+            self.o("addq.b #1,d6")
+            self.o("addq.w #1,d7")
+            self.o("jsr dispatch")
+            tgt = self.an.resolve(ins.loc, (ret + 1) & 0xFFFF) if ins.loc[0].startswith("b") \
+                else (ins.loc[0], (ret + 1) & 0xFFFF)
+            if tgt in self.an.instrs:
+                self.o(f"jmp {self.lbl(tgt)}")
+            else:
+                self.o(f"move.w #{h16((ret + 1) & 0xFFFF)},d7")
+                self.o("jmp dispatch")
+            return
+        if ins.loc in self.rts_trick and self.returns_to_far_call(ins.loc):
+            pass        # the end of a far-called routine: a plain return
+        elif ins.loc in self.rts_trick:
             if not self.rts_is_jump(ins.loc):
                 self.warn(ins.loc, "RTS is used both as a return and as a jump; "
                                    "translated as a return")
             else:
-                self.o("addq.b #2,d6")
-                self.o("move.b 0(a2,d6.w),d7")
-                self.o("lsl.w #8,d7")
-                self.o("subq.b #1,d6")
-                self.o("move.b 0(a2,d6.w),d7")
-                self.o("addq.b #1,d6")
-                self.o("addq.w #1,d7")
-                self.o("jmp dispatch")
+                self.emit_pop_jump()
                 return
         self.o("addq.b #2,d6")
         self.o("rts")
+
+    def pushed_jump(self, pha):
+        """PHA, ..., PHA, RTS: falling into the RTS from the second PHA is a
+        jump to the pushed address + 1 (whatever else reaches the RTS)."""
+        an = self.an
+        rts = an.instrs.get((pha.loc[0], pha.loc[1] + 1))
+        if rts is None or rts.mn != "RTS":
+            return False
+        ends = getattr(self, "_ends", None)
+        if ends is None:
+            ends = self._ends = {(i.loc[0], i.loc[1] + i.length): i for i in an.instrs.values()}
+        p2 = ends.get(pha.loc)
+        p3 = p2 and ends.get(p2.loc)
+        return bool(p3 and p3.mn == "PHA") and self.far_call(rts) is None
+
+    def emit_pop_jump(self):
+        self.o("addq.b #2,d6")
+        self.o("move.b 0(a2,d6.w),d7")
+        self.o("lsl.w #8,d7")
+        self.o("subq.b #1,d6")
+        self.o("move.b 0(a2,d6.w),d7")
+        self.o("addq.b #1,d6")
+        self.o("addq.w #1,d7")
+        self.o("jmp dispatch")
 
     def rts_is_jump(self, loc):
         """An RTS the traces saw used as a jump, in code nobody calls with a
@@ -837,8 +1031,8 @@ class Translator:
                 F = DEFS.get(mn, 0) & an.live_out.get(l, ALL)
                 free = 0
                 fl = self.fall_loc(ins)
-                if fl == nxt and nxt is not None:
-                    nins = an.instrs[nxt]
+                if fl == nxt and nxt is not None and mn not in ("PLP", "RTI"):
+                    nins = an.instrs[nxt]   # (PLP: flags come back in registers)
                     if nins.mn in BRANCHES and self.single_pred(nxt, l) \
                             and nxt not in self.idle_self:
                         f = USES[nins.mn]
@@ -848,6 +1042,9 @@ class Translator:
                 ccr = self.emit(ins, F, free)
                 if free and free not in ccr and not free & self.stored:
                     raise TranslateError(f"{fmt_loc(l)}: flag for the next branch was lost")
+                if mn == "PHA" and self.pushed_jump(ins):
+                    self.emit_pop_jump()
+                    falls = False
             if falls:
                 fl = self.fall_loc(ins)
                 if fl != nxt:

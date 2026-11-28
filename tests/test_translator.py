@@ -219,7 +219,60 @@ def big_mmc1_rom():
     return ines([bytes(other)] * 7 + [bytes(code)], mapper=1)
 
 
+def tricks_rom():
+    """Stack tricks from Faxanadu: a far call through a helper that reads the
+    target from data after the JSR and pushes its own return address, a jump
+    table through PHA/PHA/RTS, and waits for the NMI that compare RAM with
+    RAM (and one through a JSR)."""
+    a = Asm(0xC000)
+    L, op = a.label, a.op
+    L("reset")
+    op("SEI"); op("LDX", "imm", 0xFF); op("TXS")
+    L("vw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vw")
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    L("main")
+    op("JSR", "abs", "far"); a.word("tgt-1")            # far call: target in data
+    op("INC", "zp", 0x30)                                # comes back here
+    op("LDA", "zp", 0x31); op("INC", "zp", 0x31); op("AND", "imm", 1); op("ASL", "acc")
+    op("TAY"); op("LDA", "absy", "tab+1"); op("PHA"); op("LDA", "absy", "tab"); op("PHA")
+    op("RTS")                                            # jump table
+    L("back")
+    op("LDA", "zp", 0x11); op("CLC"); op("ADC", "imm", 2); op("STA", "zp", 0x12)
+    L("w1"); op("LDA", "zp", 0x11); op("CMP", "zp", 0x12); op("BCC", "rel", "w1")
+    L("w2"); op("JSR", "abs", "chk"); op("BCC", "rel", "w2")
+    op("INC", "zp", 0x33)
+    op("JMP", "abs", "main")
+    L("chk"); op("LDA", "zp", 0x11); op("SEC"); op("SBC", "zp", 0x12); op("CMP", "imm", 3)
+    op("RTS")
+    L("far")
+    op("PLA"); op("STA", "zp", 0xE0); op("PLA"); op("STA", "zp", 0xE1)
+    op("LDA", "zp", 0xE0); op("CLC"); op("ADC", "imm", 2); op("STA", "zp", 0xE2)
+    op("LDA", "zp", 0xE1); op("ADC", "imm", 0); op("PHA"); op("LDA", "zp", 0xE2); op("PHA")
+    op("LDY", "imm", 1); op("LDA", "indy", 0xE0); op("STA", "zp", 0xE3)
+    op("INY"); op("LDA", "indy", 0xE0); op("STA", "zp", 0xE4)
+    op("LDA", "imm", ">epi-1"); op("PHA"); op("LDA", "imm", "<epi-1"); op("PHA")
+    op("LDA", "zp", 0xE4); op("PHA"); op("LDA", "zp", 0xE3); op("PHA")
+    op("RTS")
+    L("epi"); op("INC", "zp", 0x34); op("RTS")
+    L("tgt"); op("INC", "zp", 0x35); op("RTS")
+    L("j0"); op("INC", "zp", 0x36); op("JMP", "abs", "back")
+    L("j1"); op("INC", "zp", 0x37); op("JMP", "abs", "back")
+    L("nmi"); op("INC", "zp", 0x11); op("RTI")
+    L("tab"); a.word("j0-1", "j1-1")
+    code = bytearray(a.assemble())
+    code += bytes(0x4000 - len(code))
+    n, r = a.labels["nmi"], a.labels["reset"]
+    code[0x3FFA:0x4000] = bytes((n & 0xFF, n >> 8, r & 0xFF, r >> 8, n & 0xFF, n >> 8))
+    return ines([bytes(code)], mapper=0)
+
+
 class TranslatorTest(unittest.TestCase):
+    def test_stack_tricks(self):
+        rom = tricks_rom()
+        res = run(rom, trace_of(rom, 40), 30, lambda f: 0)
+        self.assertIsNone(res.error)
+        self.assertTrue(res.ok, "\n".join(res.lines))
+
     def test_fixed_bank_data_past_64k(self):
         rom = big_mmc1_rom()
         res = run(rom, trace_of(rom, 4), 3, lambda f: 0)

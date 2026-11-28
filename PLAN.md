@@ -403,6 +403,46 @@ Next, drawing: copy_lines is now the biggest single cost while scrolling
 the lines on the screen itself would save it, but the back screen is two
 frames old and has sprites on it.
 
+Second game: Faxanadu (US PRG1, NTSC, MMC1, CHR RAM, 256 KB). Traced with
+a button script (`play.txt` style: title, intro, the gate, the first
+town) and built with nothing written for it. What it needed, all generic:
+
+- Region: the builder takes the trace's region; NTSC gets a 60 Hz screen
+  ($FF820A bit 1, put back on exit) and NTSC sound pitches
+  (`apu.consts("ntsc")`). `tools.st.hatari --hz 60 --memsize 1`.
+- Waits on RAM compared with a constant or another RAM byte (LDA/CMP/Bcc
+  back) are idle loops in the analyzer. Idle loops now yield when the
+  branch goes back (before: before the load, which ran the NMI too early
+  when the loop would not have waited at all).
+- Loops that only read RAM and call only functions that only read, each
+  time round starting with a read: `hook_wait` (yields on the main thread,
+  does nothing in the NMI handler).
+- PLP followed by a branch: the "free flag" short cut does not apply.
+- PHA, x, PHA, RTS falling through: a jump (`pushed_jump`).
+- Far call (push return constants, push target, RTS): `far_call` turns it
+  into `jsr dispatch` + `jmp` to the return address + 1; RTSs the traces saw
+  go only there are plain returns (`returns_to_far_call`).
+- JSR with data after it, whose callee pops the return address and pushes
+  one past the data: `inline_return` finds where the traces saw it come back
+  and makes the JSR a real call followed by a jump there.
+- Test: `test_stack_tricks` (a ROM with all of these, RAM checked against
+  the 6502 every NMI). Zelda still matches for 3000 NMIs.
+
+Per-NMI RAM compare does not work for Faxanadu: its main thread does the
+game work and the NES interrupts it anywhere, while the ST only runs the
+NMI where the game waits; frame counters and the like drift. The picture
+check (`--check` with the button script) and Hatari are the tests for it.
+
+Faxanadu options: `--split-delay 8 --top 16` (status bar fully on screen).
+Hatari, 1 MB: intro 51.6, the first town 53-60 frames a second (60 Hz).
+
+Next for Faxanadu:
+1. Memory: 464 KB once loaded, ~406 KB is free on a 520 ST. The ROM is
+   256 KB; banks (or parts) that are only ever run as code, never read as
+   data, need not be in the program.
+2. More traces (the rest of the game): code no trace ran goes through the
+   interpreter.
+
 1. Done, small left-overs: io_read/io_write save only the registers each
    path uses (PPU writes: two instead of four; $2007 first in the
    compare chain), PHP and PLP inline (PLP sets only the flags still

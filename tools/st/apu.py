@@ -9,7 +9,8 @@ YM registers:
   pulse 1  -> YM channel A      pulse 2 -> YM channel B
   triangle -> YM channel C      noise   -> YM noise, on channel C
 
-Pitches are converted for a PAL NES (1662607 Hz) and the ST's 2 MHz YM.
+Pitches are converted for a PAL NES (1662607 Hz) and the ST's 2 MHz YM
+(consts("ntsc"): an NTSC NES, 1789773 Hz, for the runtime).
 Pulse duty cycles and the DMC are not played. NES volumes (linear) go to
 YM levels (about 3 dB a step) through VOL; the triangle, which has no
 volume, plays at TRI_VOL.
@@ -24,6 +25,16 @@ LENGTHS = [10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14,
            12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30]
 NOISE_PAL = [4, 8, 14, 30, 60, 88, 118, 148, 188, 236, 354, 472, 708, 944, 1890, 3778]
 NOISE_YM = [max(1, min(31, round(p * 2_000_000 / (16 * CPU)))) for p in NOISE_PAL]
+NOISE_NTSC = [4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068]
+
+
+def consts(region="pal"):
+    """(PULSE_K, TRI_K, NOISE_YM) for a PAL or an NTSC NES."""
+    if region == "pal":
+        return PULSE_K, TRI_K, NOISE_YM
+    cpu = 1789773
+    return (round(2_000_000 * 16 / (16 * cpu) * 4096), round(2_000_000 * 32 / (16 * cpu) * 4096),
+            [max(1, min(31, round(p * 2_000_000 / (16 * cpu)))) for p in NOISE_NTSC])
 VOL = [0] + [max(1, min(15, round(15 + 2 * math.log2(v / 15)))) for v in range(1, 16)]
 TRI_VOL = 13
 

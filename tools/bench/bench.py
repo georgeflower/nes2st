@@ -351,7 +351,11 @@ class Translated:
             # the flag clears at the end of vblank, before the next NMI
             self.phase = "render"
             self._d7(d7 & ~0xFF)
-        elif name in YIELDS:
+        elif name == "hook_wait" and self.in_nmi:
+            pass
+        elif name in YIELDS or name == "hook_wait":
+            if name == "hook_wait":
+                name = "hook_idle"
             if self.in_nmi:
                 raise BenchError(f"the NMI handler waits ({name}); not supported")
             self.stop = name

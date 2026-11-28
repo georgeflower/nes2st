@@ -63,7 +63,7 @@ def bss_layout():
            ("rowdirty", 256, 4), ("linecopy", 400, 4), ("sp_lists", 3 * SPRITE_LIST, 4),
            ("plist0", 4, 4), ("plist1", 4, 4), ("clist", 4, 4), ("sp_pvar", 4, 4),
            ("sp_plist", 4, 4), ("sp_ent", 4, 4), ("cursig", 52, 4), ("sig0", 52, 4),
-           ("sig1", 52, 4), ("sp_marked", 4, 4), ("sp_hash", 256, 4), ("chr_gen", 2, 2), ("sp_global", 1, 1), ("sc_ok", 1, 1),
+           ("sig1", 52, 4), ("sp_marked", 4, 4), ("sp_hash", 256, 4), ("chr_gen", 2, 2), ("sp_global", 1, 1), ("sc_ok", 1, 1), ("old_sync", 1, 1),
            ("sc_key", 4 * SC_N, 4), ("sc_sig", 52, 4), ("sc_data", 128 * SC_N, 4),
            ("sp_chg", 1, 1), ("skipped", 1, 1), ("frame_t0", 4, 4),
            ("apu_reg", 24, 2), ("apu_len", 4, 2), ("env_start", 4, 2), ("env_div", 4, 2),
@@ -156,7 +156,7 @@ pmask:                  ; attribute palette -> plane 2 and 3 masks
 
 class StSource:
     def __init__(self, mapper, mapper_obj, chr_ram, prg_banks, fixed, entries, top=24,
-                 test=False, autoplay=None, split_delay=2, max_skip=1, hstep=1):
+                 test=False, autoplay=None, split_delay=2, max_skip=1, hstep=1, region="pal"):
         self.mapper = mapper          # iNES mapper number
         self.m = mapper_obj           # the tracer's mapper object, at power-on
         self.chr_ram = chr_ram
@@ -169,6 +169,7 @@ class StSource:
         self.split_delay = split_delay  # lines from sprite 0's top to where the split shows
         self.max_skip = max_skip      # frames in a row the picture may be skipped when behind
         self.hstep = hstep            # sideways scroll rounded to this while moving (1: exact)
+        self.region = region          # pal: 50 Hz screen; ntsc: 60 Hz screen, NTSC pitches
 
     # ------------------------------------------------------------------------
     def entry(self, name, how):
@@ -249,11 +250,16 @@ class StSource:
     move.w  #37,-(sp)           ; Vsync
     trap    #14
     addq.l  #2,sp
+    move.b  $ffff820a.w,old_sync
+{sync}
     lea     $ffff8240.w,a0
     moveq   #15,d0
 .black:
     clr.w   (a0)+
     dbra    d0,.black"""
+            os_screen = os_screen.replace("{sync}", "    bclr    #1,$ffff820a.w      ; 60 Hz, like an NTSC NES"
+                                          if self.region == "ntsc" else
+                                          "    bset    #1,$ffff820a.w      ; 50 Hz")
             os_vectors = """    move.w  #$2700,sr
     move.l  $70.w,old_vbl
     move.l  $118.w,old_acia
@@ -284,6 +290,7 @@ test_exit:
 .pal:
     move.l  (a0)+,(a1)+
     dbra    d0,.pal
+    move.b  old_sync,$ffff820a.w
     move.l  old_sp,sp
     move.w  old_rez,-(sp)
     move.l  old_phys,-(sp)
@@ -473,6 +480,11 @@ hook_idle:
     tst.b   in_nmi
     bne.s   nmi_waits
     bra.w   frame_pass
+
+hook_wait:                      ; a loop that only reads RAM went round
+    tst.b   in_nmi
+    beq.w   frame_pass
+    rts
 
 hook_vblank:
     tst.b   in_nmi
@@ -3005,9 +3017,10 @@ sc_get:
     # ------------------------------------------------------------------------
     def sound(self):
         from . import apu
-        return (f"PULSE_K equ {apu.PULSE_K}\nTRI_K equ {apu.TRI_K}\nTRI_VOL equ {apu.TRI_VOL}\n"
+        pulse_k, tri_k, noise_ym = apu.consts(self.region)
+        return (f"PULSE_K equ {pulse_k}\nTRI_K equ {tri_k}\nTRI_VOL equ {apu.TRI_VOL}\n"
                 + SOUND + "lentab:\n" + _dc("b", apu.LENGTHS) + "\nnoise_ym:\n"
-                + _dc("b", apu.NOISE_YM) + "\nvoltab:\n" + _dc("b", apu.VOL) + "\n    even\n")
+                + _dc("b", noise_ym) + "\nvoltab:\n" + _dc("b", apu.VOL) + "\n    even\n")
 
     # ------------------------------------------------------------------------
     def interrupts(self):
