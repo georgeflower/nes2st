@@ -514,6 +514,8 @@ class Translator:
         raise TranslateError(f"{fmt_loc(ins.loc)}: no destination for {ins.text()}")
 
     def store(self, ins, reg):
+        if ins.mode == ABS and ins.operand == 0x4011:
+            return              # the DMC's DAC: samples are not played on the ST
         d = self.dst(ins)
         if d is None:
             self.o(f"move.b {reg},d7")

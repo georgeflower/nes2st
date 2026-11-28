@@ -539,6 +539,10 @@ Fourth game: Punch-Out!! (USA, NTSC, MMC2, 128 KB PRG + 128 KB CHR ROM).
   pictures (an animation frame or two out); Hatari 512 KB: 55 frames a
   second on the menus, about 30 in the fight (sprites are most of the time).
 
+- Writes to $4011 (the DMC's DAC) are left out of the translation: samples
+  are not played, and Punch-Out!!'s speech loop at the start took four
+  times as long as on the NES with them going through io_write.
+
 Next: MMC3 (Little Nemo, mapper 4: two switched 8 KB windows, 1-2 KB CHR
 banks, the scanline IRQ for its status bar).
 

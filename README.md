@@ -282,7 +282,8 @@ What the program does on the ST:
   on YM channels A, B and C, the noise on the YM's noise generator (mixed
   into C). Envelopes, length counters, sweeps and the triangle's linear
   counter run once a NES frame; pitches are converted for the 2 MHz YM.
-  Pulse duty cycles and the DMC (samples) are not played. When the game
+  Pulse duty cycles and the DMC (samples) are not played (writes to $4011
+  are left out of the translation altogether). When the game
   runs slower than 50 frames a second, so does its music.
   `tools/st/apu.py` is the same thing in Python; the tests check the
   68000 code against it, YM register by register, every frame.
