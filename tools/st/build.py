@@ -72,9 +72,13 @@ def translate(rom, trace, log, omit=()):
 
 
 def build_program(rom, trace=None, log=None, top=24, test=False, translated=None, autoplay=None,
-                  split_delay=2, max_skip=1, hstep=1, region=None):
+                  split_delay=2, max_skip=1, hstep=1, region=None, mem_limit=None,
+                  bank_plan=None, bank_slots=None):
     """Returns a Program. `translated` = (analysis, translator, source) to
-    reuse a translation."""
+    reuse a translation. `mem_limit` (KB): if the program (with its BSS)
+    would need more on a real ST, the banks the traces saw least are kept
+    packed and unpacked when mapped (`bank_plan` sets that by hand:
+    {"cold": [banks], "slots": n})."""
     from tools.progress import Log
     log = log or Log(quiet=True)
     an, tr, game_src = translated or translate(rom, trace, log)
@@ -89,18 +93,97 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
     for need in ("reset", "nmi"):
         if need not in entries:
             raise BuildError(f"the {need} handler was not found")
-    st = StSource(cart.mapper, nes.mapper, cart.chr_ram, len(cart.prg) // 0x4000, tr.fixed,
-                  entries, top=top, test=test, autoplay=autoplay, split_delay=split_delay,
-                  max_skip=max_skip, hstep=hstep, region=region)
+    nbanks = len(cart.prg) // 0x4000
+    kw = dict(top=top, test=test, autoplay=autoplay, split_delay=split_delay,
+              max_skip=max_skip, hstep=hstep, region=region)
+    if bank_plan is not None and "packed" not in bank_plan:
+        bank_plan = dict(bank_plan, packed=packed_banks(cart, bank_plan["cold"]))
+    prog = _assemble(cart, nes, tr, entries, game_src, kw, bank_plan, log)
+    need = prog.info["memory"]
+    if bank_plan is None and mem_limit and not test and need > mem_limit * 1024:
+        plan = choose_bank_plan(an, cart, tr.fixed, need, mem_limit * 1024, bank_slots, log)
+        if plan:
+            prog = _assemble(cart, nes, tr, entries, game_src, kw, plan, log)
+            log.info(f"Memory: {need // 1024} KB with every bank as it is; "
+                     f"{prog.info['memory'] // 1024} KB with banks "
+                     f"{', '.join(str(b) for b in plan['cold'])} packed "
+                     f"({plan['slots']} unpacked at a time)")
+            if prog.info["memory"] > mem_limit * 1024:
+                log.info("Warning: " + f"the program still needs {prog.info['memory'] // 1024} KB, "
+                         f"more than --mem-limit {mem_limit} KB")
+    return prog
+
+
+def packed_banks(cart, banks):
+    from .lz import pack
+    out = {}
+    for b in banks:
+        out[b] = pack(cart.prg[b * 0x4000:(b + 1) * 0x4000])
+    return out
+
+
+def choose_bank_plan(an, cart, fixed, need, limit, slots, log):
+    """Which banks to keep packed so the program fits in `limit` bytes: the
+    ones the traces saw mapped in the fewest frames first. More unpack slots
+    cost memory but keep more packed banks unpacked at once; the choice with
+    the fewest frames spent in packed banks wins."""
+    nbanks = len(cart.prg) // 0x4000
+    if cart.mapper not in (1, 2) or nbanks <= 2:
+        log.info("Warning: " + f"the program needs {need // 1024} KB; packing banks is only done for "
+                 f"MMC1 and UxROM games")
+        return None
+    use = {int(k[1:]): v for k, v in (an.trace.get("bank_frames") or {}).items()}
+    cands = sorted((b for b in range(nbanks) if b != fixed), key=lambda b: (use.get(b, 0), b))
+    if not an.trace.get("bank_frames"):
+        log.info("Warning: " + "the traces do not say how often each bank is used (trace again with this "
+                 "version of the tracer); packing banks in number order")
+    log.info(f"The program needs {need // 1024} KB, over the limit: packing ROM banks")
+    packed = {}
+    best = None
+    for nslots in ([slots] if slots else [1, 2, 3]):
+        size = need + nslots * 0x4000
+        cold = []
+        for b in cands:
+            if size <= limit:
+                break
+            if b not in packed:
+                packed.update(packed_banks(cart, [b]))
+            size -= 0x4000 - ((len(packed[b]) + 1) & ~1)
+            cold.append(b)
+        # the fewer frames the packed banks were used in, the fewer unpacks
+        cost = (size > limit, sum(use.get(b, 0) for b in cold), nslots)
+        if best is None or cost < best[0]:
+            best = (cost, {"cold": cold, "slots": nslots, "packed": {b: packed[b] for b in cold}})
+    return best[1]
+
+
+def _assemble(cart, nes, tr, entries, game_src, kw, plan, log):
+    nbanks = len(cart.prg) // 0x4000
+    st = StSource(cart.mapper, nes.mapper, cart.chr_ram, nbanks, tr.fixed, entries,
+                  bank_plan=plan, **kw)
     src = st.source() + "\n" + game_src
-    prg = bytes(cart.prg)
     chr_rom = b"" if cart.chr_ram else bytes(cart.chr[:0x2000])
+    blobs = []
+    for b in range(nbanks):
+        if plan and b in plan["cold"]:
+            data = plan["packed"][b]
+            blobs.append(data + bytes(len(data) & 1))
+        else:
+            blobs.append(bytes(cart.prg[b * 0x4000:(b + 1) * 0x4000]))
+    prg = b"".join(blobs)
+    screens = 2 if kw["test"] else 1
+    nslots = plan["slots"] if plan else 0
 
     def layout(base, code_len):
         code_len = (code_len + 3) & ~3
-        syms = {"prg": base + code_len, "chr_rom": base + code_len + len(prg)}
+        syms = {"chr_rom": base + code_len + len(prg)}
+        a = base + code_len
+        for b, blob in enumerate(blobs):
+            syms[f"bank{b}"] = a
+            a += len(blob)
+        syms["prg"] = syms[f"bank{tr.fixed}"] - tr.fixed * 0x4000 if plan else base + code_len
         text_len = code_len + len(prg) + len(chr_rom)
-        bss, bss_len = bss_symbols(base + text_len)
+        bss, bss_len = bss_symbols(base + text_len, screens, nslots)
         syms.update(bss)
         syms["bss_len"] = bss_len
         return syms, text_len, bss_len
@@ -124,7 +207,7 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
         if code_a[i:i + 2] != code_b[i:i + 2]:
             va = int.from_bytes(code_a[i:i + 4], "big")
             vb = int.from_bytes(code_b[i:i + 4], "big")
-            if i + 4 > n or vb - va != DELTA:
+            if i + 4 > n or (vb - va) & 0xFFFFFFFF != DELTA:
                 raise BuildError(f"code at offset {i:#x} changes with the load address "
                                  f"but is not a 32-bit address")
             relocs.append(i)
@@ -138,5 +221,6 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
         "code": len(code_a), "rom": len(prg) + len(chr_rom), "bss": bss_len,
         "relocs": len(relocs), "dispatch": tr.n_dispatch, "stubs": len(tr.stubs),
         "untranslated_entries": [n for n, (lab, _) in entries.items() if lab is None],
+        "memory": text_len + bss_len + 256, "packed": plan["cold"] if plan else [],
     }
     return Program(text, bss_len, relocs, sym_a, info)

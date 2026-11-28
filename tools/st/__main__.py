@@ -149,6 +149,13 @@ def main(argv=None):
                     help="while the picture moves sideways, round its scroll to 8 or 16 pixels: "
                          "16 moves whole bit-plane words, far faster, in steps (Zelda: 16; "
                          "default 1: exact)")
+    ap.add_argument("--mem-limit", type=int, default=400, metavar="KB",
+                    help="if the program needs more than this once loaded, ROM banks the traces "
+                         "saw least are kept packed and unpacked when the game maps them "
+                         "(default 400: a 512 KB ST; 0: never)")
+    ap.add_argument("--bank-slots", type=int, choices=(1, 2, 3, 4), metavar="N",
+                    help="how many packed banks can be unpacked at once (16 KB each; "
+                         "default: 2 if that fits, else 1)")
     ap.add_argument("--region", choices=("pal", "ntsc"),
                     help="the NES the game is for: pal runs the ST screen at 50 Hz, ntsc at "
                          "60 Hz with NTSC sound pitches (default: the trace's region)")
@@ -189,13 +196,16 @@ def main(argv=None):
             autoplay, _ = load_input(args.autoplay, 0, args.region, log)
         prog = build_program(rom, log=log, top=args.top, translated=translated, autoplay=autoplay,
                              split_delay=args.split_delay, max_skip=args.max_skip,
-                             hstep=args.hscroll_step, region=args.region)
+                             hstep=args.hscroll_step, region=args.region,
+                             mem_limit=args.mem_limit, bank_slots=args.bank_slots)
     except BuildError as e:
         sys.exit(f"build failed: {e}")
     i = prog.info
-    total = len(prog.text) + prog.bss_len
-    log.info(f"Program: {i['code'] // 1024} KB of 68000 code, {i['rom'] // 1024} KB of ROM, "
-             f"{i['bss'] // 1024} KB of work memory; {total // 1024} KB in all once loaded")
+    total = i["memory"]
+    packed = f" ({len(i['packed'])} banks packed)" if i["packed"] else ""
+    log.info(f"Program: {i['code'] // 1024} KB of 68000 code, {i['rom'] // 1024} KB of ROM{packed}, "
+             f"{i['bss'] // 1024} KB of work memory; {total // 1024} KB in all once loaded "
+             f"(the second screen is TOS's own)")
     if total > 400 * 1024:
         log.info("Note: that is more than the ~400 KB a 512 KB ST has free")
     if i["untranslated_entries"]:
@@ -217,8 +227,8 @@ def main(argv=None):
     spath = os.path.splitext(ppath)[0] + ".sym"
     with open(spath, "w") as f:
         for k, v in sorted(prog.syms.items(), key=lambda kv: kv[1]):
-            if "." in k or k in ("bss_len", "bss_longs", "TOP", "PAR_LONGS", "SPOTS_BYTES"):
-                continue
+            if "." in k or k in ("bss_len", "bss_longs", "prg") or k == k.upper():
+                continue        # (upper case: equ constants, not addresses)
             f.write(f"{v:08x} T {k}\n")
     log.info(f"Wrote {dpath} (AUTO\\{name}, {len(data) // 1024} KB), {ppath} and "
              f"{spath} (symbols for Hatari's debugger: symbols {os.path.basename(spath)} TEXT)")

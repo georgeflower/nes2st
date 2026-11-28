@@ -48,6 +48,8 @@ class Tracer:
         self.ram_code = {}                        # RAM/WRAM site -> instruction bytes (hex), first seen
         self.ram_code_changed = set()             # RAM/WRAM sites whose bytes changed between runs
         self.mapped = defaultdict(set)            # JSR/JMP site outside $8000-$BFFF -> banks at $8000
+        self.bank_frames = defaultdict(int)       # bank at $8000 -> frames it was run or read in
+        self._bank_frame = {}
         self.illegal = None
         # shadow call stack: entries (sp_after_push, return_pc, site, kind)
         self._shadow = []
@@ -81,6 +83,14 @@ class Tracer:
         sh = self._shadow
         if r == "ram" or r == "wram":
             self._note_ram_code(site, pc, opcode, mode)
+
+        if 0x8000 <= pc < 0xC000 or (ea is not None and 0x8000 <= ea < 0xC000
+                                      and mn not in ("JMP", "JSR")):
+            b = self.nes.mapper.prg_offset(0x8000) // 0x4000
+            fr = self.nes.frame
+            if self._bank_frame.get(b) != fr:
+                self._bank_frame[b] = fr
+                self.bank_frames[b] += 1
 
         if (mn == "JSR" or mn == "JMP") and not 0x8000 <= pc < 0xC000:
             banks = self.mapped[site]
@@ -178,6 +188,7 @@ class Tracer:
             "ram_code": dict(sorted(self.ram_code.items())),
             "ram_code_changed": sorted(self.ram_code_changed),
             "mapped": {k: [f"b{b}" for b in sorted(v)] for k, v in sorted(self.mapped.items())},
+            "bank_frames": {f"b{b}": n for b, n in sorted(self.bank_frames.items())},
             "illegal": self.illegal,
         }
 
@@ -200,9 +211,9 @@ def merge(a, b):
         for k, v in b.get(key, {}).items():
             m.setdefault(k, set()).update(v)
         out[key] = {k: sorted(v) for k, v in sorted(m.items())}
-    for key in ("dropped_returns",):
-        m = dict(a[key])
-        for k, v in b[key].items():
+    for key in ("dropped_returns", "bank_frames"):
+        m = dict(a.get(key, {}))
+        for k, v in b.get(key, {}).items():
             m[k] = m.get(k, 0) + v
         out[key] = dict(sorted(m.items()))
     io = {k: dict(v) for k, v in a["io"].items()}

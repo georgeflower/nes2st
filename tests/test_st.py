@@ -439,3 +439,56 @@ class SoundTest(unittest.TestCase):
                 for addr, v in groups.get(j, []):
                     model.write(addr, v)
                 model.frame()
+
+
+def banks_rom():
+    """UxROM, 4 banks: every NMI reads bytes from the three switched banks
+    (each holds different bytes) into RAM."""
+    a = Asm(0xC000)
+    L, op = a.label, a.op
+    L("reset")
+    op("SEI"); op("LDX", "imm", 0xFF); op("TXS")
+    L("vw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vw")
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    L("idle"); op("JMP", "abs", "idle")
+    L("nmi")
+    op("INC", "zp", 0x10)
+    for b in (0, 2, 1, 0):
+        op("LDA", "imm", b); op("STA", "abs", "bankv+%d" % b)   # bus conflict safe
+        op("LDX", "zp", 0x10)
+        op("LDA", "absx", 0x8000 + b * 0x1111 & 0xBF00)
+        op("LDY", "zp", 0x10); op("STA", "absy", 0x0300 + b * 0x40)
+    op("RTI")
+    L("bankv"); a.byte(0, 1, 2, 3)
+    code = bytearray(a.assemble())
+    code += bytes(0x4000 - len(code))
+    n, r = a.labels["nmi"], a.labels["reset"]
+    code[0x3FFA:0x4000] = bytes((n & 0xFF, n >> 8, r & 0xFF, r >> 8, n & 0xFF, n >> 8))
+    banks = []
+    for b in range(3):
+        banks.append(bytes(((i * (b + 3) + b * 77) ^ (i >> 7)) & 0xFF for i in range(0x4000)))
+    return ines(banks + [bytes(code)], mapper=2)
+
+
+class PackedBankTest(unittest.TestCase):
+    def test_lz_round_trip(self):
+        from tools.st.lz import pack, unpack
+        for data in (bytes(0x4000), bytes(range(256)) * 64, banks_rom()[16:0x4010],
+                     bytes((i * 7919) >> 3 & 0xFF for i in range(0x4000))):
+            self.assertEqual(unpack(pack(data), len(data)), data)
+
+    def test_packed_banks(self):
+        """Banks kept packed and unpacked into one slot when mapped: the
+        same RAM as the 6502 every NMI, with every switch an unpack."""
+        from tools.st.build import translate
+        from tools.st.compare import compare_run
+        from tools.progress import Log
+        rom = banks_rom()
+        tr = trace_of(rom, 6)
+        log = Log(quiet=True)
+        trn = translate(rom, tr, log)
+        for plan in ({"cold": [0, 1, 2], "slots": 1}, {"cold": [1, 2], "slots": 2}):
+            with self.subTest(plan=plan):
+                ok, n, lines, _ = compare_run(rom, trn, 12, lambda f: 0, log, bank_plan=plan)
+                self.assertTrue(ok, "\n".join(lines))
+                self.assertEqual(n, 12)

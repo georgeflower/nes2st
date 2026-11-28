@@ -18,7 +18,7 @@ def describe(ref, an, d):
     return f"${a:04X}: 6502 ${rv:02X} (last written by {rw_s}), ST ${tv:02X}"
 
 
-def compare_run(rom, translated, nmis, buttons, log, top=24, region="pal"):
+def compare_run(rom, translated, nmis, buttons, log, top=24, region="pal", **build_kw):
     """Returns (ok, nmis compared, lines to print)."""
     an = translated[0]
     ref = Reference(rom, region)
@@ -30,7 +30,8 @@ def compare_run(rom, translated, nmis, buttons, log, top=24, region="pal"):
         f += 1
         prog.update(len(ref.snaps))
     prog.done(len(ref.snaps))
-    st = build_program(rom, log=log, top=top, test=True, translated=translated, region=region)
+    st = build_program(rom, log=log, top=top, test=True, translated=translated, region=region,
+                       **build_kw)
     h = StHarness(st)
     h.pad_log = ref.pad_log
     log.info("Running the ST program")

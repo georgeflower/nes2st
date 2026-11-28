@@ -436,12 +436,28 @@ check (`--check` with the button script) and Hatari are the tests for it.
 Faxanadu options: `--split-delay 8 --top 16` (status bar fully on screen).
 Hatari, 1 MB: intro 51.6, the first town 53-60 frames a second (60 Hz).
 
-Next for Faxanadu:
-1. Memory: 464 KB once loaded, ~406 KB is free on a 520 ST. The ROM is
-   256 KB; banks (or parts) that are only ever run as code, never read as
-   data, need not be in the program.
-2. More traces (the rest of the game): code no trace ran goes through the
-   interpreter.
+Memory (done): Faxanadu needed 464 KB, a 520 ST has ~406 KB free.
+- The second screen is TOS's own (Physbase at start; the test build still
+  has two): 32 KB less for every game. Zelda: 354 KB.
+- Packed banks: `--mem-limit` (default 400 KB). Over it, the builder
+  packs ROM banks (tools/st/lz.py: literal runs, near and far copies,
+  parsed optimally; Faxanadu's banks pack to 3-90 %) in the order of the
+  traces' `bank_frames` (frames each bank was run or read in, new in the
+  tracer), and set_bank unpacks a packed bank into one of N 16 KB slots
+  (the oldest one goes). N = 1, 2 or 3, whichever leaves the fewest
+  traced frames in packed banks. bank_tab/bank_cold tables; `prg` is
+  worked out so prg + fixed * $4000 is the fixed bank's data.
+- Faxanadu: 398 KB, banks 0, 1, 2, 4, 6, 8, 9, 10, 11 packed, 1 slot; in
+  Hatari with 512 KB: title, the town, 40-60 frames a second; lz_unpack
+  about 400,000 cycles a bank (2.5 VBLs).
+- Tests: LZ round trip; a UxROM ROM reading all its banks each NMI with
+  every bank packed (1 slot) and two packed (2 slots), RAM against the
+  6502.
+- Code bytes never read as data could also go (~20 KB in Faxanadu), but
+  they sit between data; not needed yet.
+
+Next for Faxanadu: more traces (the rest of the game); code no trace ran
+is translated where the analyzer finds it, else interpreted.
 
 1. Done, small left-overs: io_read/io_write save only the registers each
    path uses (PPU writes: two instead of four; $2007 first in the

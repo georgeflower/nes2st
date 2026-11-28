@@ -37,9 +37,9 @@ PPU and a renderer into a real ST program on a floppy image. It draws the
 picture in software. Zelda plays at about 30-36 frames a second.
 
 Step 7, a second game, has started: Faxanadu (US, NTSC) builds and runs in
-Hatari at 60 Hz with no changes made for it, at 50-60 frames a second in the
-first town. It needs a 1 MB ST for now (464 KB once loaded: the whole 256 KB
-ROM goes in).
+Hatari at 60 Hz with no changes made for it, at 40-60 frames a second in the
+first town, on a 512 KB ST: ROM banks the traces saw least are kept packed
+(398 KB once loaded).
 
 ## Tracer
 
@@ -230,6 +230,15 @@ What the program does on the ST:
   runs. 50 frames a second at most, like a PAL NES; an NTSC game (the
   trace's region, or `--region ntsc`) gets a 60 Hz screen and NTSC sound
   pitches.
+- Memory: one of the two screens is the one TOS already has. If the program
+  would still need more than `--mem-limit` KB once loaded (default 400, a
+  520 ST), the ROM banks the traces saw mapped in the fewest frames are kept
+  packed (`tools/st/lz.py`, a small LZ77) and unpacked into a 16 KB slot
+  when the game maps them (`--bank-slots`, 1-4; by default the choice that
+  keeps the most-used banks as they are). Unpacking a bank takes about 2.5
+  VBLs, so it is for the banks a game reads now and then (graphics for a new
+  area, say). The tracer counts the frames each bank is used in
+  (`bank_frames`); trace again with this version for that.
 - Low resolution, the 256 NES pixels in the middle, NES lines 24 to 223
   (`--top` moves that window; the ST shows 200 of the 240 lines).
 - Colours: background palette p, colour c is ST colour p*4+c, so the bit
