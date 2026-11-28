@@ -266,7 +266,47 @@ def tricks_rom():
     return ines([bytes(code)], mapper=0)
 
 
+def busy_rom():
+    """Kid Icarus's main loop: it keeps working until the NMI sets a flag
+    (the NES interrupts it; the ST must let the NMI in where the tracer saw
+    it come in), and the work loop pushes its own return address and leaves
+    through a branch to an RTS that only ever jumps."""
+    a = Asm(0xC000)
+    L, op = a.label, a.op
+    L("reset")
+    op("SEI"); op("LDX", "imm", 0xFF); op("TXS")
+    L("vw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vw")
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    L("main")
+    op("JSR", "abs", "work"); op("LDA", "zp", 0x40); op("BPL", "rel", "main")
+    op("LDA", "imm", 0); op("STA", "zp", 0x40); op("INC", "zp", 0x41)
+    op("JMP", "abs", "main")
+    L("work")
+    op("LDX", "imm", 0)
+    L("wl"); op("LDA", "imm", ">cont-1"); op("PHA"); op("LDA", "imm", "<cont-1"); op("PHA")
+    op("LDA", "zpx", 0x50); op("BEQ", "rel", "r1")
+    op("LDA", "imm", 2); op("STA", "zpx", 0x60); op("RTS")
+    L("r1"); op("LDA", "imm", 1); op("STA", "zpx", 0x60); op("RTS")
+    L("cont"); op("INX"); op("CPX", "imm", 3); op("BCC", "rel", "wl")
+    op("RTS")
+    L("nmi"); op("SEC"); op("ROR", "zp", 0x40); op("INC", "zp", 0x51); op("RTI")
+    code = bytearray(a.assemble())
+    code += bytes(0x4000 - len(code))
+    n, r = a.labels["nmi"], a.labels["reset"]
+    code[0x3FFA:0x4000] = bytes((n & 0xFF, n >> 8, r & 0xFF, r >> 8, n & 0xFF, n >> 8))
+    return ines([bytes(code)], mapper=0)
+
+
 class TranslatorTest(unittest.TestCase):
+    def test_nmi_comes_in_on_a_busy_loop(self):
+        rom = busy_rom()
+        tr = trace_of(rom, 40)
+        self.assertTrue(tr.get("nmi_loops"))
+        res = run(rom, tr, 30, lambda f: 0)
+        self.assertIsNone(res.error)
+        self.assertTrue(res.ok, "\n".join(res.lines))
+        self.assertEqual(res.nmis, 30)
+
     def test_stack_tricks(self):
         rom = tricks_rom()
         res = run(rom, trace_of(rom, 40), 30, lambda f: 0)

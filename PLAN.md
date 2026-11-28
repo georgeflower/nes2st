@@ -459,6 +459,46 @@ Memory (done): Faxanadu needed 464 KB, a 520 ST has ~406 KB free.
 Next for Faxanadu: more traces (the rest of the game); code no trace ran
 is translated where the analyzer finds it, else interpreted.
 
+Third game: Kid Icarus (USA/Europe Rev 1, NTSC, MMC1, 128 KB, CHR RAM).
+Traced with a button script (title, menu, start, stage 1-1) and 3000
+frames of random buttons. What it needed, all generic:
+
+- Code in cartridge RAM that changes (a jump table the game rewrites):
+  left to the interpreter (`ram_code_changed`).
+- The NMI handler far-calls through `JMP ($6FFA)` after pushing a return
+  address: `jump_call` (with JSRs allowed between the pushes and the JMP).
+- Busy loops that store constants: still read-only waits.
+- JSRs whose return address is sometimes dropped (PLA PLA, JMP away) and
+  sometimes used: real calls; the instruction that drops the frame drops
+  the 68000 return address too (`mixed_drop`, the tracer's `drop_sites`).
+- The main loop works until the NMI sets a flag (`80A7: JMP 8095`, the
+  flag read in a function it calls). The tracer now records, for every
+  NMI, the last loop (a branch or JMP back whose target runs straight on to
+  it) the main thread went round before the NMI, counted when the main
+  thread gets back to that branch before any other loop goes round
+  (`nmi_loops`). Loops with at least max(3, frames/100) such NMIs get
+  `hook_wait` on the way back. hook_wait now waits for a VBL on the ST
+  (tick != last_tick) and in the test build lets a frame pass every 256th
+  time.
+- `PHA PHA` of a return address, then a branch to code ending in RTS
+  (a loop that uses RTS to go back): the tracer records the RTSs that make
+  matching JSR returns (`rts_returns`); an RTS that only ever jumped is a
+  pop-jump even if its function is called with JSR.
+- Test: `test_nmi_comes_in_on_a_busy_loop` (both, RAM against the 6502 for
+  30 NMIs). Zelda still matches for 3000 NMIs; Faxanadu's picture checks
+  at 600/1500/3000 frames still match.
+
+Kid Icarus results: the picture matches the NES at 600, 1500 and 3000
+frames apart from enemies a frame or two out and the top lines; 306 KB
+loaded (no packed banks); Hatari, 512 KB: title 28.7, stage 1-1 27.2
+frames a second (of 60). Game code (b7, b2, b4) is about 40 % of the time
+in play, sprites about 25 %.
+
+Next: mappers. MMC2 (Punch-Out!!, mapper 9: 8 KB PRG banks, CHR banks
+switched by the PPU reading tiles $FD/$FE) and MMC3 (Little Nemo, mapper
+4: 8 KB PRG banks, 1-2 KB CHR banks, scanline IRQ). Both need CHR ROM
+banking in the renderer.
+
 1. Done, small left-overs: io_read/io_write save only the registers each
    path uses (PPU writes: two instead of four; $2007 first in the
    compare chain), PHP and PLP inline (PLP sets only the flags still

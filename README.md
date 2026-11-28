@@ -41,6 +41,10 @@ Hatari at 60 Hz with no changes made for it, at 40-60 frames a second in the
 first town, on a 512 KB ST: ROM banks the traces saw least are kept packed
 (398 KB once loaded).
 
+A third game, Kid Icarus (USA/Europe Rev 1, NTSC, MMC1), builds with nothing
+written for it and plays stage 1-1 like the NES (picture checks against the
+tracer's NES), 306 KB once loaded; about 27-29 frames a second in Hatari.
+
 ## Tracer
 
 Needs Python 3.10 or newer, no other packages.
@@ -161,6 +165,16 @@ and the traces, nothing per game):
   `CMP #2`, `BCC` back), or that go through a small function which only
   reads: when the loop goes round, a frame passes (`hook_wait`; nothing in
   the NMI handler itself).
+- Main loops that keep working while they wait for the NMI (Kid Icarus
+  updates its random numbers until the NMI sets a flag): the tracer notes
+  the loops the main thread was going round when an NMI came in
+  (`nmi_loops`), and there `hook_wait` lets the NMI in once a VBL has
+  passed, as the NES would. (In the test build, which has no clock, every
+  256th time round.)
+- Push a return address, then branch to code that ends in RTS (a loop
+  using RTS as "go back"): an RTS the traces saw only jump, never come back
+  from a JSR (`rts_returns`), is a jump even when the code around it is
+  called with JSR.
 
 The output is also assembled once with a small built-in 68000 assembler
 (`tools/m68k/asm.py`) as a check; it covers the subset the translator writes.
@@ -239,6 +253,8 @@ What the program does on the ST:
   VBLs, so it is for the banks a game reads now and then (graphics for a new
   area, say). The tracer counts the frames each bank is used in
   (`bank_frames`); trace again with this version for that.
+  (Traces made before `nmi_loops` and `rts_returns` were added still
+  work, but games like Kid Icarus need new ones.)
 - Low resolution, the 256 NES pixels in the middle, NES lines 24 to 223
   (`--top` moves that window; the ST shows 200 of the 240 lines).
 - Colours: background palette p, colour c is ST colour p*4+c, so the bit

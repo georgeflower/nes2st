@@ -65,7 +65,7 @@ def bss_layout(screens=2, slots=0):
            ("sp_plist", 4, 4), ("sp_ent", 4, 4), ("cursig", 52, 4), ("sig0", 52, 4),
            ("sig1", 52, 4), ("sp_marked", 4, 4), ("sp_hash", 256, 4), ("chr_gen", 2, 2), ("sp_global", 1, 1), ("sc_ok", 1, 1), ("old_sync", 1, 1),
            ("sc_key", 4 * SC_N, 4), ("sc_sig", 52, 4), ("sc_data", 128 * SC_N, 4),
-           ("sp_chg", 1, 1), ("skipped", 1, 1), ("frame_t0", 4, 4),
+           ("sp_chg", 1, 1), ("skipped", 1, 1), ("wait_n", 1, 1), ("frame_t0", 4, 4),
            ("apu_reg", 24, 2), ("apu_len", 4, 2), ("env_start", 4, 2), ("env_div", 4, 2),
            ("env_decay", 4, 2), ("apu_per", 4, 2), ("sw_div", 2, 2), ("sw_rel", 2, 2),
            ("ym_shadow", 12, 2), ("full_a", 1, 1), ("full_b", 1, 1), ("par_both", 1, 1),
@@ -461,6 +461,12 @@ fatal:
 
     # ------------------------------------------------------------------------
     def hooks(self):
+        # The test build has no clock: there a loop waiting on the NMI lets
+        # a frame pass every 256th time round.
+        wait_due = """    addq.b  #1,wait_n
+    bne.s   .r""" if self.test else """    move.l  tick,d7
+    cmp.l   last_tick,d7
+    beq.s   .r"""
         return f"""
 ; ---------------------------------------------------------------------------
 ; hooks called by the translated code
@@ -498,9 +504,12 @@ hook_idle:
     bne.s   nmi_waits
     bra.w   frame_pass
 
-hook_wait:                      ; a loop that only reads RAM went round
-    tst.b   in_nmi
-    beq.w   frame_pass
+hook_wait:                      ; a loop waiting on RAM the NMI changes went round:
+    tst.b   in_nmi              ; the NMI comes in here once a VBL has passed
+    bne.s   .r
+{wait_due}
+    bra.w   frame_pass
+.r:
     rts
 
 hook_vblank:
@@ -511,7 +520,7 @@ hook_vblank:
     rts
 
 hook_s0_set:                    ; sprite 0 is hit: the split
-    bsr.s   nmi_frame_start
+    bsr.w   nmi_frame_start
     sf      phase
     move.b  #$40,d7
     tst.b   split_flag
@@ -528,7 +537,7 @@ hook_s0_set:                    ; sprite 0 is hit: the split
     rts
 
 hook_s0_clear:
-    bsr.s   nmi_frame_start
+    bsr.w   nmi_frame_start
     tst.b   in_nmi
     bne.s   .now
     tst.b   phase
