@@ -65,12 +65,15 @@ status bar.
 Needs Python 3.10 or newer, no other packages.
 
 ```
-python -m tools.tracer run GAME.nes --frames 3000 --input play.txt --out trace.json
+python -m tools.tracer run GAME.nes --frames 3000 --input inputs/punchout.txt --out trace.json
 python -m tools.tracer run GAME.nes --frames 3000 --mash 7 --merge-into trace.json
 python -m tools.tracer merge a.json b.json --out all.json
 python -m tools.tracer stats trace.json
 ```
 
+- The `inputs` folder has the button scripts used for the games so far
+  (punchout.txt, littlenemo.txt, kidicarus.txt, faxanadu.txt, zelda.txt):
+  through the menus and into the first fight or level.
 - `--input` takes a button script: one line per change, `<frame> <buttons>`,
   buttons joined with `+`, `-` for none. Buttons are held until the next line.
   It also takes an FCEUX movie (`.fm2`): see "Recording play" below.

@@ -71,6 +71,13 @@ def parse_input(path):
 def load_input(path, offset=0, region="pal", log=None):
     """Button changes from an input script or an .fm2 movie, as a sorted
     list of (frame, buttons)."""
+    import os
+    if not os.path.isfile(path):
+        here = os.path.join(os.path.dirname(__file__), "..", "..", "inputs")
+        known = sorted(os.listdir(here)) if os.path.isdir(here) else []
+        raise SystemExit(f"Error: input script {path} not found. Give the path to one "
+                         f"(the inputs folder has: {', '.join('inputs/' + k for k in known)}), "
+                         f"or use --mash N for random buttons instead.")
     if path.lower().endswith(".fm2"):
         try:
             movie = load_movie(path)
