@@ -680,3 +680,7 @@ straight into the "replace" back end.
 
 Step 3 matters most: comparing RAM every frame finds translation bugs long
 before any graphics work.
+
+Button scripts: the ones used for the five games are in `inputs/`
+(through the menus into the first fight or level). A missing input script
+now gives a plain message naming them, not a Python traceback.
