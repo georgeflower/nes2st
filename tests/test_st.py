@@ -728,3 +728,46 @@ class SourceTest(unittest.TestCase):
                 code, syms = assemble(prog.source(path), base=0, incdir=d)
             self.assertEqual(code, prog.text)
             self.assertEqual(syms["stack_top"], prog.syms["stack_top"])
+
+
+def restart_rom():
+    """Codemasters style: the main loop saves S inside a subroutine; the NMI
+    handler does its work, puts S back (LDX saved / TXS) and jumps into the
+    main loop again: it never returns, and the code it threw away never
+    finishes. The main loop then returns from the subroutine it was in."""
+    a = Asm(0xC000)
+    L, op = a.label, a.op
+    L("reset")
+    op("SEI"); op("LDX", "imm", 0xFF); op("TXS")
+    L("vw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vw")
+    op("JSR", "abs", "outer")
+    L("never"); op("JMP", "abs", "never")
+    L("outer"); op("TSX"); op("STX", "zp", 0x21)     # S inside outer
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    L("main"); op("INC", "zp", 0x30)
+    op("LDA", "zp", 0x31); op("CMP", "imm", 3); op("BCC", "rel", "spin")
+    op("LDA", "imm", 0); op("STA", "zp", 0x31); op("JSR", "abs", "inner")
+    L("spin"); op("JMP", "abs", "spin")         # idle until the NMI
+    L("inner"); op("INC", "zp", 0x33); op("RTS")
+    L("nmi"); op("INC", "zp", 0x31); op("INC", "zp", 0x34)
+    op("LDX", "zp", 0x21); op("TXS"); op("JMP", "abs", "main")
+    code = bytearray(a.assemble())
+    code += bytes(0x4000 - len(code))
+    n, r = a.labels["nmi"], a.labels["reset"]
+    code[0x3FFA:0x4000] = bytes((n & 0xFF, n >> 8, r & 0xFF, r >> 8, n & 0xFF, n >> 8))
+    return ines([bytes(code)], mapper=0)
+
+
+class NmiRestartTest(unittest.TestCase):
+    def test_nmi_that_never_returns(self):
+        from tools.st.build import translate
+        from tools.st.compare import compare_run
+        from tools.progress import Log
+        rom = restart_rom()
+        log = Log(quiet=True)
+        tr = trace_of(rom, 20)
+        self.assertTrue(tr.get("int_dropped"))
+        trn = translate(rom, tr, log)
+        ok, n, lines, h = compare_run(rom, trn, 15, lambda f: 0, log)
+        self.assertTrue(ok, "\n".join(lines))
+        self.assertEqual(n, 15)

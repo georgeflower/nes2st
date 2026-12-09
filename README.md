@@ -118,7 +118,7 @@ frames from the same point, so a movie can drift out of step with the game;
 `--input-offset 1` (or `-1`) moves the input a frame later (or earlier).
 
 Supported mappers so far: NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3 (4),
-AxROM (7), MMC2 (9). MMC3's scanline IRQ is counted once a rendered line.
+AxROM (7), MMC2 (9), GxROM (66), Camerica/Codemasters (71). MMC3's scanline IRQ is counted once a rendered line.
 The pictures (`--shots`) fetch CHR through a copy of the mapper fed the
 mapper writes of the frame, so CHR bank switches (and MMC2's latches) show.
 
@@ -327,8 +327,20 @@ What the program does on the ST:
   show, and sprites with those tiles); a tile row uses the latch it starts
   with, and a $FD/$FE tile switches the tiles after it.
 - Not done yet: the 8-sprites-a-line limit (all 64 are drawn), the
-  left-column mask, MMC3's PRG mode with $C000 switched. Mappers 0, 1
-  (MMC1), 2, 4 (MMC3), 7 and 9 (MMC2).
+  left-column mask, MMC3's PRG mode with $C000 switched, 32 KB PRG
+  switching (AxROM 7, GxROM 66: the tracer runs them, the ST program does
+  not yet), splits timed by counting cycles (no sprite 0 or IRQ; Micro
+  Machines' title). Mappers 0, 1 (MMC1), 2, 4 (MMC3), 9 (MMC2) and 71
+  (Camerica: like UxROM, bank register at $C000-$FFFF; $9000-$9FFF picks a
+  one-screen nametable, as Fire Hawk does).
+- An NMI handler that never returns (Codemasters games: it sets S back to
+  a value the main loop saved, then jumps into the main loop): the traces
+  show the TXS throwing the interrupt's frame away (`int_dropped`), calls
+  and returns then go through the NES stack, and on the ST a TXS in the
+  NMI handler that leaves S at or above where the NMI came in ends the NMI
+  there: the 68000 stack goes back to the main thread's and the code goes
+  on as the main thread (`hook_txs`). The test bench and `--compare` count
+  such an NMI as finished at that TXS.
 
 Keys: arrows, X or Control = A, Z, Space or Alternate = B, Tab = Select,
 Return = Start, Esc = quit. A joystick in port 1 works too (fire = A).

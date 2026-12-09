@@ -165,6 +165,46 @@ class UxROM(Mapper):
         return b * 0x4000 + (addr & 0x3FFF)
 
 
+class Camerica(UxROM):
+    """Mapper 71 (Codemasters / Camerica, BF909x): like UxROM, but the bank
+    register is at $C000-$FFFF. Writes to $9000-$9FFF pick a single-screen
+    nametable (only Fire Hawk does that); $8000-$BFFF otherwise does
+    nothing."""
+    name = "Camerica"
+
+    def write(self, addr, value, rmw_second):
+        if addr >= 0xC000:
+            self.bank = value & 0x0F
+            return True
+        if 0x9000 <= addr < 0xA000:
+            self.mirroring = "b" if value & 0x10 else "a"
+        return False
+
+
+class GxROM(Mapper):
+    """Mapper 66 (GxROM, MHROM): a 32 KB PRG bank (bits 4-5) and an 8 KB
+    CHR bank (bits 0-1), both in one register at $8000-$FFFF."""
+    name = "GxROM"
+
+    def __init__(self, cart):
+        super().__init__(cart)
+        self.bank = 0
+        self.chr_bank = 0
+
+    def write(self, addr, value, rmw_second):
+        old = self.bank
+        self.bank = (value >> 4) & 3
+        self.chr_bank = value & 3
+        return self.bank != old
+
+    def prg_offset(self, addr):
+        banks = max(1, self.prg_len // 0x8000)
+        return (self.bank % banks) * 0x8000 + (addr - 0x8000) % min(self.prg_len, 0x8000)
+
+    def chr_offset(self, addr):
+        return (self.chr_bank * 0x2000 + addr) % len(self.cart.chr)
+
+
 class CNROM(NROM):
     name = "CNROM"
 
@@ -347,7 +387,7 @@ class MMC3(Mapper):
             self.irq = True
 
 
-MAPPERS = {0: NROM, 1: MMC1, 2: UxROM, 3: CNROM, 4: MMC3, 7: AxROM, 9: MMC2}
+MAPPERS = {0: NROM, 1: MMC1, 2: UxROM, 3: CNROM, 4: MMC3, 7: AxROM, 9: MMC2, 66: GxROM, 71: Camerica}
 
 
 # ---------------------------------------------------------------------------

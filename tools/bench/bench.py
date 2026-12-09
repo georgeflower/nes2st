@@ -117,15 +117,17 @@ class Reference:
     def _on_int(self, kind, from_pc, target):
         # the frame the interrupt started in: a long NMI can end a frame or
         # two later, but it read the controller near its start
-        self._int.append((kind, self.nes.frame))
+        self._int.append((kind, self.nes.frame, self.nes.cpu.sp))
 
     def _on_instr(self, pc, opcode, mn, mode, ea, sp_before):
         if self.recording is not None:
             n = self.nes
             bank = n.mapper.prg_offset(0x8000) // 0x4000
             self.recording.append((self.where((pc, bank, None)), mn, bool(self._int)))
+        if mn == "TXS" and self._int and self.nes.cpu.sp >= self._int[-1][2] + 3:
+            mn = "RTI"      # the handler threw the interrupted code away: it is over
         if mn == "RTI" and self._int:
-            kind, start = self._int.pop()
+            kind, start, _ = self._int.pop()
             if kind == "nmi":
                 b = self.nes.bus
                 self.snaps.append((start, bytes(b.ram), bytes(b.wram),
@@ -353,6 +355,8 @@ class Translated:
             self._d7(d7 & ~0xFF)
         elif name == "hook_wait" and self.in_nmi:
             pass
+        elif name == "hook_txs":
+            pass                # (an NMI that never returns is only handled on the ST)
         elif name in YIELDS or name == "hook_wait":
             if name == "hook_wait":
                 name = "hook_idle"

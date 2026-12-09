@@ -691,3 +691,27 @@ the ROM data it includes (NAME.ROM). The built-in assembler gained
 file is checked: it assembles to the same bytes as the program
 (SourceTest; Punch-Out!!, Little Nemo and Zelda checked by hand). Not
 checked with vasm itself here.
+
+New games (Dec 2026):
+
+- Super Mario Bros. (NROM): RAM matches the 6502 for 3000 NMIs with
+  inputs/smb.txt; full speed (60 frames a second) in Hatari, 512 KB.
+  `--top 16` shows the status bar's labels.
+- Micro Machines (mapper 71, added): the NMI handler restarts the main loop
+  (TXS + JMP, no RTI), now handled (hook_txs, `int_dropped` in the traces).
+  RAM matches for 364 NMIs, then the music differs by a frame (the main
+  loop on the 6502 is cut off by the NMI in the middle of its work; on
+  the ST it finishes first). Still to do: the title's split is timed by
+  counting cycles, with no sprite 0 hit, so the ST draws the whole screen
+  with the scroll of the lower part. Next step: the tracer records the
+  scanline of mid-frame $2005/$2006 writes per site, and the ST takes the
+  split line from that. Getting past the title by script is also still
+  open (inputs/micromachines.txt does not reach the menu yet).
+- Dragon Power (GxROM, mapper 66, added to the tracer): 32 KB PRG
+  switching through a routine at the same address in every bank (bus
+  conflict table at $FFCC). Still to do on the ST: both 16 KB windows
+  switched (the $C000 one through a second bank pointer, as MMC3's $A000),
+  code after a mapper write that changes its own window going on in the
+  new bank (through the dispatcher), and 8 KB CHR ROM banks.
+- Fire Emblem (Unl, mapper 165, 640 KB): an MMC3 with MMC2-style CHR
+  latches; 640 KB of ROM does not fit in 512 KB. Not planned.

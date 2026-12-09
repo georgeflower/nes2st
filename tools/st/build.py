@@ -135,7 +135,7 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
     region = region or (trace or {}).get("region") or "pal"
     nes = NES(rom)
     cart = nes.cart
-    if cart.mapper not in (0, 1, 2, 3, 4, 7, 9):
+    if cart.mapper not in (0, 1, 2, 3, 4, 7, 9, 71):
         raise BuildError(f"mapper {cart.mapper} is not supported by the ST runtime")
     if cart.four_screen:
         raise BuildError("four-screen nametables are not supported")
@@ -263,9 +263,9 @@ def choose_bank_plan(an, cart, need, limit, slots, log):
     at once; the choice with the fewest unpacks wins."""
     U = an.U
     nbanks = len(cart.prg) // U
-    if cart.mapper not in (1, 2, 4, 9) or nbanks <= 2:
+    if cart.mapper not in (1, 2, 4, 9, 71) or nbanks <= 2:
         log.info("Warning: " + f"the program needs {need // 1024} KB; packing banks is only done for "
-                 f"MMC1, UxROM, MMC2 and MMC3 games")
+                 f"MMC1, UxROM, Camerica, MMC2 and MMC3 games")
         return None
     use = {int(k[1:]): v for k, v in (an.trace.get("bank_frames") or {}).items()}
     seq = an.trace.get("bank_seq")

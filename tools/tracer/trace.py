@@ -41,6 +41,7 @@ class Tracer:
         self.rts_returns = set()                  # RTS sites seen making a matching JSR return
         self.dropped_returns = defaultdict(int)   # JSR site whose return address was discarded
         self.txs_dropped = defaultdict(int)       # JSR site whose frame a TXS left behind
+        self.int_dropped = defaultdict(int)       # TXS site that threw an interrupt's frame away
         self.drop_sites = defaultdict(set)        # instruction -> JSR sites whose frames it dropped (together)
         self.rti_jumps = defaultdict(set)         # RTI that does not return to the interrupted code
         self.interrupts = defaultdict(set)        # "nmi"/"irq" -> handler locations
@@ -165,6 +166,8 @@ class Tracer:
                 gone.append(ent[2])
             elif ent[3] == "jsr":
                 self.txs_dropped[ent[2]] += 1
+            else:       # an interrupt that will never return (RTI)
+                self.int_dropped[site] += 1
         if gone:
             ds = self.drop_sites[site]
             if len(ds) < 8:
@@ -271,6 +274,7 @@ class Tracer:
             "rti_jumps": sets(self.rti_jumps),
             "dropped_returns": dict(sorted(self.dropped_returns.items())),
             "txs_dropped": dict(sorted(self.txs_dropped.items())),
+            "int_dropped": dict(sorted(self.int_dropped.items())),
             "drop_sites": sets(self.drop_sites),
             "interrupts": sets(self.interrupts),
             "stack_sites": sets(self.stack_sites),
@@ -308,7 +312,8 @@ def merge(a, b):
             m.setdefault(k, set()).update(v)
         out[key] = {k: sorted(v) for k, v in sorted(m.items())}
     out["bank_seq"] = a.get("bank_seq", []) + b.get("bank_seq", [])
-    for key in ("dropped_returns", "bank_frames", "nmi_loops", "chr_frames", "txs_dropped"):
+    for key in ("dropped_returns", "bank_frames", "nmi_loops", "chr_frames", "txs_dropped",
+                "int_dropped"):
         m = dict(a.get(key, {}))
         for k, v in b.get(key, {}).items():
             m[k] = m.get(k, 0) + v

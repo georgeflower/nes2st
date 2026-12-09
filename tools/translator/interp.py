@@ -83,7 +83,7 @@ def _handler(op):
     if mn == "TSX":
         return ["move.b d6,d1"] + NZ("d1") + nxt
     if mn == "TXS":
-        return ["move.b d1,d6"] + nxt
+        return ["move.b d1,d6", "jsr hook_txs"] + nxt
     if mn in ("INX", "INY", "DEX", "DEY"):
         r = REG[mn[2]]
         return [f"{'addq' if mn[0] == 'I' else 'subq'}.b #1,{r}"] + NZ(r) + nxt

@@ -145,7 +145,7 @@ class Analysis:
         fixed = {0x8000: None, 0xC000: None}
         if m in (0, 3):
             fixed = {0x8000: 0, 0xC000: min(1, last)}
-        elif m == 2:
+        elif m in (2, 71):
             fixed[0xC000] = last
         elif m == 1:
             fixed[0xC000] = last  # MMC1 mode 3, the usual power-on setup
@@ -279,6 +279,12 @@ class Analysis:
             if f"{site[0]}:{(site[1] + 3) & 0xFFFF:04X}" in resumed:
                 dropped.add(site)
                 self.task_switch = True
+        if tr.get("int_dropped"):
+            # the interrupt handler throws the interrupted code's stack away
+            # (TXS) and never returns: it restarts the main loop
+            self.task_switch = True
+            self.log.info("The NMI handler restarts the main loop (TXS, no RTI): "
+                          "calls and returns go through the NES stack")
         self.dropped = dropped
         # routines that throw their caller's return address away (jump-table
         # helpers): every call to them does, also the calls no trace ran

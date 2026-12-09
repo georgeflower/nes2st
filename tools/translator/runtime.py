@@ -45,6 +45,8 @@ HOOKS = [
                       # value, value>>1, ... value>>4 (STA/LSR A x4/STA)
     "hook_wait",      # a loop that only reads RAM went round: let a frame pass,
                       # unless this is the NMI handler (then nothing)
+    "hook_txs",       # after TXS (d6 = new S): in the NMI handler, an S at or
+                      # above the one it came in at means it will not return
 ]
 
 KEY_RAM = 0x40

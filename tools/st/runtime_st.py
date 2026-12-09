@@ -48,14 +48,15 @@ KEY_ESC = 0x01
 def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, chr_slots=0):
     """(name, size, alignment) of everything that needs no space on disk."""
     longs = ["tick", "last_tick", "pend_base", "old_vbl", "old_acia", "old_ssp", "old_sp",
-             "old_phys", "old_log", "scr_back", "scr_front", "rg_dest", "frames"]
+             "old_phys", "old_log", "scr_back", "scr_front", "rg_dest", "frames", "main_sp",
+             "nmi_ret"]
     words = ["ppu_t", "ppu_v", "top_t", "split_y", "v2006", "old_rez", "rg_v", "rg_y",
              "rg_y1", "rg_key", "fatal_pc", "fatal_col"]
     bytes_ = ["ppu_ctrl", "ppu_mask", "ppu_status", "ppu_oamaddr", "ppu_w", "ppu_finex",
               "ppu_buf", "ppu_openbus", "pad_state", "pad_shift", "pad_strobe", "mmc1_shift",
               "mmc1_ctrl", "mmc1_chr0", "mmc1_chr1", "mmc1_prg", "rmw2", "phase", "in_nmi",
               "top_ctrl", "top_mask", "top_finex", "split_flag", "wrote2006", "flip_state",
-              "quit", "joy", "ikbd_left", "ikbd_kind", "rg_fx", "rg_ctrl", "cur_bank"]
+              "quit", "joy", "ikbd_left", "ikbd_kind", "rg_fx", "rg_ctrl", "cur_bank", "nmi_s"]
     out = [("vars", 20, 4), ("chr_regs", 8, 2), ("chr_old", 8, 2), ("lat_start", 2, 2),
            ("lat_line", 240, 2), ("lat_old", 240, 2), ("kh_y", 2, 2), ("bg_pg", 16, 4),
            ("bg_lst", 2, 2), ("rt_cache", 256, 2), ("strig", 65 * 4, 2), ("sc_ptr", 4, 4),
@@ -487,6 +488,7 @@ start:
     lea     vars,a6
     move.b  #{bank0},{0}(a6)
     move.w  #$2300,sr
+    move.l  sp,main_sp          ; the main thread's stack, for an NMI that never returns
 {self.entry("reset", "jmp")}
 
 clear_bss:
@@ -663,6 +665,31 @@ hook_s0_clear:
 .now:
     sf      phase
     clr.b   d7
+    rts
+; hook_txs: after TXS. In the NMI handler, a stack pointer at or above the
+; one the NMI came in at throws away what the NMI interrupted: the handler
+; will not return (some games restart their main loop from the NMI). The
+; 68000 stack goes back to the main thread's, the NMI is over, and the code
+; goes on from here as the main thread.
+hook_txs:
+    tst.b   in_nmi
+    beq.s   .r
+    cmp.b   nmi_s,d6
+    bcc.s   .abort
+.r:
+    rts
+.abort:
+    move.l  (sp)+,nmi_ret
+    sf      in_nmi
+    andi.b  #$3F,ppu_status
+{"    bsr.w   test_nmi_done" if self.test else ""}
+    tst.b   fs_done
+    bne.s   .fsd
+    bsr.w   frame_start
+.fsd:
+    st      phase
+    movea.l main_sp,sp
+    move.l  nmi_ret,-(sp)
     rts
 """
 
@@ -1608,6 +1635,29 @@ mmc1_apply:
     movem.l (sp)+,d5-d6
     rts
 """
+        elif self.mapper == 71:
+            body = """mapper_write:          ; Camerica: bank at $C000-$FFFF
+    move.w  a0,d6
+    cmpi.w  #$C000,d6
+    bcs.s   .lo
+    move.b  d7,d6
+    bsr.w   set_bank
+    bra.s   .out
+.lo:
+    andi.w  #$F000,d6
+    cmpi.w  #$9000,d6           ; $9000-$9FFF: one-screen nametable (Fire Hawk)
+    bne.s   .out
+    moveq   #0,d6
+    btst    #4,d7
+    beq.s   .a
+    moveq   #1,d6
+.a:
+    bsr.w   set_mirroring
+.out:
+    movem.l (sp)+,a0-a1
+    movem.l (sp)+,d5-d6
+    rts
+"""
         elif self.mapper == 7:
             body = """mapper_write:
     moveq   #0,d6
@@ -1749,6 +1799,7 @@ frame_pass:
     st      phase
     st      in_nmi
     movem.l (sp),d0-d7/a0-a6
+    move.b  d6,nmi_s            ; S the NMI came in at (see hook_txs)
     subq.b  #3,d6
 {self.entry("nmi", "jsr")}
 {"    bsr.w   test_nmi_done" if self.test else ""}

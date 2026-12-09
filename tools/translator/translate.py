@@ -578,6 +578,7 @@ class Translator:
             return self.nz("d1", F, free, True)
         if mn == "TXS":
             self.o("move.b d1,d6")
+            self.o("jsr hook_txs")
             return {}
         if mn in ("INX", "INY", "DEX", "DEY"):
             r = REG[mn[2]]
