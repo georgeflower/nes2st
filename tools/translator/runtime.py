@@ -58,6 +58,8 @@ KEY_WRAM = 0x41
 def _fixed_key(an):
     """d7.w = an address in the fixed windows -> d6 = its bank (the
     dispatch key)."""
+    if an.fixed_start >= 0x10000:
+        return "    moveq   #0,d6               ; (no fixed bank)"
     if an.U == 0x4000:
         return f"    moveq   #{an.fixed[an.fixed_start]},d6"
     first = an.fixed[an.fixed_start]
@@ -72,7 +74,7 @@ def _bank_key(an):
     """d7.w = an address in a switched window -> d6 = the bank there."""
     if len(an.switched) > 1:
         return f"""    moveq   #0,d6
-    cmpi.w  #$A000,d7
+    cmpi.w  #${0x8000 + an.U:04X},d7
     bcc.s   .w2
     move.b  {VAR_BANK}(a6),d6
     bra.s   .key
@@ -101,6 +103,19 @@ def _read_switched(an):
     return out
 
 
+def _read_fixed(an):
+    """mem_read for the fixed windows (none: both switched)."""
+    fs = an.fixed_start
+    if fs >= 0x10000:
+        return ""
+    return f"""    cmpi.w  #${fs:04X},d7
+    bcs.s   .sw
+    subi.w  #${fs:04X},d7
+    lea     prg+{an.fixed_off},a0
+    move.b  0(a0,d7.w),d7
+    rts"""
+
+
 def runtime_source(an):
     """Assembly for the runtime routines, for the analyzer's bank layout:
     the PRG window(s) the game switches, and the fixed banks from
@@ -121,8 +136,7 @@ find:
     andi.l  #$FFFF,d7
     cmpi.w  #$8000,d7
     bcs.s   .low
-    cmpi.w  #${fs:04X},d7
-    bcc.s   .fixed
+{"" if fs >= 0x10000 else f"    cmpi.w  #${fs:04X},d7{chr(10)}    bcc.s   .fixed"}
 {_bank_key(an)}
     bra.s   .key
 .fixed:
@@ -282,12 +296,7 @@ mem_read:
     bcs.s   .io
     cmpi.w  #$8000,d7
     bcs.s   .wram
-    cmpi.w  #${fs:04X},d7
-    bcs.s   .sw
-    subi.w  #${fs:04X},d7
-    lea     prg+{an.fixed_off},a0
-    move.b  0(a0,d7.w),d7
-    rts
+{_read_fixed(an)}
 .sw:
 {_read_switched(an)}
 .wram:

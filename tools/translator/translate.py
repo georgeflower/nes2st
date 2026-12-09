@@ -53,14 +53,14 @@ class Translator:
         # table the game rewrites): the interpreter runs whatever is there
         self.omit |= {parse_loc(x) for x in an.trace.get("ram_code_changed", [])}
         self.log = log or an.log
-        if an.pair32:
-            raise TranslateError("32 KB PRG switching is not supported yet")
-        if an.fixed_start is None or an.fixed_start >= 0x10000:
-            raise TranslateError("no fixed banks at the top of memory; layout not supported yet")
+        if an.fixed_start is None:
+            raise TranslateError("the fixed banks are not one run of PRG; layout not supported yet")
+        # (fixed_start $10000: no fixed bank, both windows switched (32 KB
+        # switching); the one at $C000 goes through bank2_ptr like MMC3's $A000)
         self.U = an.U
         self.a3_end = 0x8000 + an.U         # the window a3 points at
         self.fixed_start = an.fixed_start   # from here to $FFFF: fixed, at prg + fixed_off
-        self.fixed = an.fixed[an.fixed_start]
+        self.fixed = an.fixed.get(an.fixed_start)
         self.lines = []
         self.stored = 0
         self.warnings = []
@@ -78,6 +78,7 @@ class Translator:
         self._polls()
         self._dispatch_set()
         self.rts_trick = {parse_loc(s) for s in an.trace.get("rts_jumps", {})}
+        self.own_switch = set()     # JSRs whose continuation goes through dispatch
         # $2000 writes the traces saw the NMI come in at once after
         self.nmi_now = {parse_loc(s) for s in an.trace.get("nmi_now", {})}
         self.rti_trick = {parse_loc(s) for s in an.trace.get("rti_jumps", {})}
@@ -185,6 +186,8 @@ class Translator:
             return True
         if mn in BRANCHES:
             return True             # where to: checked by the caller
+        if mn == "JMP" and m == ABS and lo is not None and not lo <= ins.operand <= hi:
+            return True             # a way out of the loop (a branch goes round it)
         if mn == "JSR" and depth == 0:
             # a small function that only reads, then returns
             l = (ins.loc[0], ins.operand) if not ins.loc[0].startswith("b") else \
@@ -274,6 +277,7 @@ class Translator:
         an = self.an
         d = {l for l in an.entries if l in an.instrs}
         d |= {l for l in an.functions if l in an.instrs}
+        d |= self._own_conts()
         for ents in an.jump_tables.values():
             d |= {e for e in ents if e in an.instrs}
         for locs in an.site_banks.values():
@@ -497,19 +501,21 @@ class Translator:
                 n = self.n_local
                 self.o(f"tst.w d7")
                 self.o(f"bpl.s .p{n}s")
-                self.o(f"cmpi.w #{h16(self.fixed_start)},d7")
-                self.o(f"bcc.s .p{n}f")
+                if self.fixed_start < 0x10000:
+                    self.o(f"cmpi.w #{h16(self.fixed_start)},d7")
+                    self.o(f"bcc.s .p{n}f")
                 if self.a3_end < self.fixed_start:
                     self.o(f"cmpi.w #{h16(self.a3_end)},d7")
                     self.o(f"bcc.s .p{n}s")
                 self.o(f"andi.w #{h16(self.U - 1)},d7")
                 self.o(f"move.b 0(a3,d7.w),d7")
                 self.o(f"bra.s .p{n}d")
-                self.lines.append(f".p{n}f:")
-                self.o(f"subi.w #{h16(self.fixed_start)},d7")
-                self.o(f"lea prg+${self.prg_off(self.fixed_start):X},a0")
-                self.o(f"move.b 0(a0,d7.w),d7")
-                self.o(f"bra.s .p{n}d")
+                if self.fixed_start < 0x10000:
+                    self.lines.append(f".p{n}f:")
+                    self.o(f"subi.w #{h16(self.fixed_start)},d7")
+                    self.o(f"lea prg+${self.prg_off(self.fixed_start):X},a0")
+                    self.o(f"move.b 0(a0,d7.w),d7")
+                    self.o(f"bra.s .p{n}d")
                 self.lines.append(f".p{n}s:")
                 self.o("jsr mem_read")
                 self.lines.append(f".p{n}d:")
@@ -998,6 +1004,44 @@ class Translator:
             self.o(f"{how} dispatch")
         if cont is not None:
             self.o(f"jmp {self.lbl(cont)}")
+        elif how == "jsr" and self._switches_own_window(ins, ts):
+            # the call can map another bank where this code is: go on in
+            # whatever bank is there now
+            self.o(f"move.w #{h16((ins.loc[1] + 3) & 0xFFFF)},d7")
+            self.o("jmp dispatch")
+            self.own_switch.add(ins.loc)
+
+    # mappers where one register write switches the window the code doing
+    # it runs in (UxROM, AxROM, GxROM, Camerica)
+    OWN_SWITCH = (2, 7, 66, 71)
+
+    def _switches_own_window(self, ins, ts):
+        """A JSR from a switched window to a routine that switches banks."""
+        an = self.an
+        if an.cart.mapper not in self.OWN_SWITCH:
+            return False
+        if not (ins.loc[0].startswith("b") and an.is_switched(ins.loc[1])):
+            return False
+        return any(t in an.switch_routines for t in ts)
+
+    def _own_write(self, ins):
+        """A mapper write from a switched window on such a mapper."""
+        an = self.an
+        return (an.cart.mapper in self.OWN_SWITCH and ins.loc[0].startswith("b")
+                and an.is_switched(ins.loc[1]) and ins.mn.startswith("ST")
+                and ins.mode in (ABS, ABSX, ABSY) and ins.operand >= 0x8000)
+
+    def _own_conts(self):
+        """Where code goes on after those: dispatched, so in the table, in
+        every bank that has code there."""
+        an = self.an
+        addrs = set()
+        for l, ins in an.instrs.items():
+            if self._own_write(ins):
+                addrs.add((l[1] + ins.length) & 0xFFFF)
+            elif ins.mn == "JSR" and self._switches_own_window(ins, self._targets(ins)):
+                addrs.add((l[1] + 3) & 0xFFFF)
+        return {l for l in an.instrs if l[0].startswith("b") and l[1] in addrs}
 
     def returns_to_far_call(self, loc):
         """An RTS the traces saw go only to where far calls (far_call, and
@@ -1038,6 +1082,18 @@ class Translator:
             if ins is None or ins.mn != "JSR" or self.inline_return(ins) is not None:
                 continue
             if f"{(j[1] + 3) & 0xFFFF:04X}" in ex.get(j[0], {}):
+                self.mixed_drop.add(j)
+        # a routine that sometimes returns: every call to it is such a call,
+        # also the ones no trace ran (so the frame its dropper takes off is
+        # always there)
+        sometimes = set()
+        for j in self.mixed_drop:
+            sometimes |= set(self._targets(an.instrs[j]))
+        for j in an.dropped:
+            ins = an.instrs.get(j)
+            if ins is not None and ins.mn == "JSR" and j not in self.mixed_drop \
+                    and self.inline_return(ins) is None \
+                    and set(self._targets(ins)) & sometimes:
                 self.mixed_drop.add(j)
         self.drop_pop = {}
         if getattr(self, "task", False):
@@ -1275,6 +1331,13 @@ class Translator:
                 if l in self.drop_pop:      # a call's return address dropped
                     self.o(f"lea {4 * self.drop_pop[l]}(sp),sp")
                     ccr = {}
+            if falls and self._own_write(ins):
+                # a mapper write from a switched window: the next instruction
+                # comes from whatever bank is mapped there now
+                self.o(f"move.w #{h16((l[1] + ins.length) & 0xFFFF)},d7")
+                self.o("jmp dispatch")
+                ccr = {}
+                falls = False
             if falls:
                 fl = self.fall_loc(ins)
                 if fl is None:      # runs on into another switched window

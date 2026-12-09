@@ -141,7 +141,7 @@ class Analysis:
         switched)."""
         m = self.cart.mapper
         last = self.banks - 1
-        self.pair32 = m == 7  # 32 KB switching
+        self.pair32 = m in (7, 66)  # 32 KB switching: both 16 KB windows switched
         fixed = {0x8000: None, 0xC000: None}
         if m in (0, 3):
             fixed = {0x8000: 0, 0xC000: min(1, last)}
@@ -206,6 +206,9 @@ class Analysis:
         if self.fixed[win] is not None:
             return (f"b{self.fixed[win]}", addr)
         return None
+
+    def _bytes_at(self, loc, n):
+        return bytes(self.rom_byte(loc, i) for i in range(n))
 
     def rom_byte(self, loc, i=0):
         bank = int(loc[0][1:])
@@ -296,6 +299,16 @@ class Analysis:
                 t = self.resolve(site, ins.target())
                 if t is not None:
                     self.droppers.add(t)
+        # the same routine at the same address in the other banks (games that
+        # switch 32 KB keep a copy of their far-call helpers in every bank)
+        for d in list(self.droppers):
+            if d[0].startswith("b") and self.is_switched(d[1]):
+                n = max(1, min(24, 0xFFFA - d[1])) if d[1] < 0xFFFA else 1   # (not the vectors)
+                here = self._bytes_at(d, n)
+                for b in range(self.banks):
+                    if b != int(d[0][1:]) and self.win_of(d[1]) == self.win_of(d[1]) \
+                            and self._bytes_at((f"b{b}", d[1]), n) == here:
+                        self.droppers.add((f"b{b}", d[1]))
         self.dropped_static = []
         self._no_table = set()
         work = [loc for loc, _ in seeds] + [l for l in self.instrs]

@@ -163,7 +163,7 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
     region = region or (trace or {}).get("region") or "pal"
     nes = NES(rom)
     cart = nes.cart
-    if cart.mapper not in (0, 1, 2, 3, 4, 7, 9, 71, 165):
+    if cart.mapper not in (0, 1, 2, 3, 4, 7, 9, 66, 71, 165):
         raise BuildError(f"mapper {cart.mapper} is not supported by the ST runtime")
     if cart.four_screen:
         raise BuildError("four-screen nametables are not supported")
@@ -387,7 +387,9 @@ def _assemble(cart, nes, tr, entries, game_src, kw, plan, log, chr_plan=None):
                 chr_blobs.append(bytes(cart.chr[b * cu:(b + 1) * cu]))
         chr_rom = b"".join(chr_blobs)
     else:
-        chr_rom = b"" if cart.chr_ram else bytes(cart.chr[:0x2000])
+        # (CNROM, GxROM: every 8 KB bank, copied into chr when the game picks one)
+        chr_rom = b"" if cart.chr_ram else bytes(cart.chr if cart.mapper in (3, 66)
+                                                  else cart.chr[:0x2000])
     blobs = []
     for b in range(nbanks):
         if plan and b in plan["cold"]:

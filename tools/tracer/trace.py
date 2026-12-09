@@ -8,7 +8,7 @@ Locations are written as "<region>:<addr>":
 
 from collections import defaultdict
 
-from .cpu6502 import ABSX, ABSY, INDX, INDY, IND, MODE_LEN
+from .cpu6502 import ABS, ABSX, ABSY, INDX, INDY, IND, MODE_LEN
 
 FORMAT = "nes2st-trace"
 FORMAT_VERSION = 1
@@ -194,8 +194,14 @@ class Tracer:
                     ok = True
                     break
                 ent = TABLE[bus.read(a)]
-                if not ent or ent[0] in ("RTS", "RTI", "JMP", "BRK"):
+                if not ent or ent[0] in ("RTS", "RTI", "BRK"):
                     break
+                if ent[0] == "JMP":
+                    # a way out that a branch goes round is fine; any other
+                    # JMP leaves the code
+                    t = bus.read(a + 1) | bus.read(a + 2) << 8
+                    if MODE_LEN[ent[1]] != 3 or ent[1] != ABS or target <= t <= pc:
+                        break
                 a += MODE_LEN[ent[1]]
             self._loops[site] = ok
         return ok

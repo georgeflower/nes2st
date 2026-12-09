@@ -158,7 +158,10 @@ class Reference:
         else:
             op = n.bus.wram[pc - 0x6000]
         ent = TABLE[op]
-        return ent is not None and ent[0] in ("JSR", "BRK")
+        # (PHA/PHP too: what A and the flags are when an NMI comes in depends
+        # on where it comes in, which the ST does not copy; the handler puts
+        # them back)
+        return ent is not None and ent[0] in ("JSR", "BRK", "PHA", "PHP")
 
 
 class Translated:

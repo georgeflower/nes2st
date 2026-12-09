@@ -343,11 +343,22 @@ What the program does on the ST:
   with, and a $FD/$FE tile switches the tiles after it.
 - Not done yet: the 8-sprites-a-line limit (all 64 are drawn), the
   left-column mask, MMC3's PRG mode with $C000 switched, 32 KB PRG
-  switching (AxROM 7, GxROM 66: the tracer runs them, the ST program does
-  not yet), splits timed by counting cycles (no sprite 0 or IRQ; Micro
+  splits timed by counting cycles (no sprite 0 or IRQ; Micro
   Machines' title). Mappers 0, 1 (MMC1), 2, 4 (MMC3), 9 (MMC2) and 71
   (Camerica: like UxROM, bank register at $C000-$FFFF; $9000-$9FFF picks a
   one-screen nametable, as Fire Hawk does).
+- 32 KB PRG switching (AxROM 7, GxROM 66): both 16 KB windows switched,
+  $C000 through a second bank pointer as MMC3's $A000; the NMI vector is
+  read from whichever bank is mapped. On these mappers (and UxROM,
+  Camerica) a mapper write from a switched window goes on through the
+  dispatcher in the bank now mapped, and so does the code after a JSR to a
+  bank-switch routine. A far-call helper that drops its return address
+  counts as one in every bank that has the same bytes at that address.
+  CNROM and GxROM CHR banks: the 8 KB bank is copied into the CHR buffer
+  when the game picks another.
+- A routine that sometimes drops its caller's return address and sometimes
+  returns: every call to it, also from code no trace ran, keeps the
+  return address on both stacks.
 - Mapper 165: MMC3 PRG banks with the MMC2 CHR code, one latch for both
   halves (tiles $FD/$FE of the $1000 table only, the tile itself already
   from the new bank); 4 KB CHR registers made from the 1 KB values, 0 =

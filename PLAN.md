@@ -707,12 +707,15 @@ New games (Dec 2026):
   scanline of mid-frame $2005/$2006 writes per site, and the ST takes the
   split line from that. Getting past the title by script is also still
   open (inputs/micromachines.txt does not reach the menu yet).
-- Dragon Power (GxROM, mapper 66, added to the tracer): 32 KB PRG
-  switching through a routine at the same address in every bank (bus
-  conflict table at $FFCC). Still to do on the ST: both 16 KB windows
-  switched (the $C000 one through a second bank pointer, as MMC3's $A000),
-  code after a mapper write that changes its own window going on in the
-  new bank (through the dispatcher), and 8 KB CHR ROM banks.
+- Dragon Power (GxROM, mapper 66): runs. 32 KB switching done (see the
+  README); RAM matches the 6502 for 1026 NMIs (then the main loop runs a
+  frame later than on the NES), the pictures match through the title and
+  into the first level (inputs/dragonpower.txt). Hatari 512 KB: 60 frames
+  a second on the title, about 22 in the level (sprites and the far calls
+  through the dispatcher are the cost: next to speed up). Also found:
+  the tracer did not count loops with a JMP out of them (that a branch
+  goes round) as loops the NMI comes in on; the translator's read-only
+  loop check now allows such a JMP too.
 - Fire Emblem (Unl, mapper 165, 640 KB, the Chinese version): runs, on a
   1 MB ST (832 KB once loaded; the ROM data in FIREEMBL.DAT, 306 KB
   packed). The menus match the tracer's pictures exactly; the first map
