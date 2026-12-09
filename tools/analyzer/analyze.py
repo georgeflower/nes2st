@@ -151,7 +151,7 @@ class Analysis:
             fixed[0xC000] = last  # MMC1 mode 3, the usual power-on setup
         elif m == 9:              # MMC2: $8000 switched, the last three at $A000
             fixed = {0x8000: None, 0xA000: last - 2, 0xC000: last - 1, 0xE000: last}
-        elif m == 4:              # MMC3, mode 0: $8000 and $A000 switched
+        elif m in (4, 165):       # MMC3, mode 0: $8000 and $A000 switched
             fixed = {0x8000: None, 0xA000: None, 0xC000: last - 1, 0xE000: last}
         ex = self.trace.get("executed", {})
         seen = defaultdict(set)

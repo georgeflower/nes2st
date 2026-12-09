@@ -66,6 +66,9 @@ class Mapper:
     def chr_offset(self, addr):
         return addr % len(self.cart.chr)
 
+    def chr_writable(self, addr):
+        return self.cart.chr_ram
+
     def chr_pages(self):
         """The 1 KB pages of CHR ROM the PPU can show now (for CHR ROM that
         the mapper switches; empty otherwise)."""
@@ -387,7 +390,54 @@ class MMC3(Mapper):
             self.irq = True
 
 
-MAPPERS = {0: NROM, 1: MMC1, 2: UxROM, 3: CNROM, 4: MMC3, 7: AxROM, 9: MMC2, 66: GxROM, 71: Camerica}
+class MMC3Latch(MMC3):
+    """Mapper 165 (Fire Emblem, unlicensed): an MMC3 whose CHR is two 4 KB
+    banks picked by an MMC2-style latch. One latch for both halves: the PPU
+    fetching tile $FD or $FE of the $1000 pattern table sets it. Latch $FD:
+    R0 at $0000, R2 at $1000; $FE: R1 and R4. A register holds a 1 KB bank
+    number (4 KB bank = value / 4); 0 means the 4 KB of CHR RAM, which this
+    class keeps after the CHR ROM in cart.chr."""
+    name = "MMC3 + latch"
+
+    def __init__(self, cart):
+        super().__init__(cart)
+        self.rom_len = len(cart.chr)
+        if not cart.chr_ram:
+            cart.chr = bytearray(cart.chr) + bytearray(0x1000)
+        self.latch = 0          # 0 = $FD, 1 = $FE (power on: $FD)
+
+    def _bank(self, half):
+        r = (0, 2)[half] if self.latch == 0 else (1, 4)[half]
+        return self.regs[r]
+
+    def chr_offset(self, addr):
+        v = self._bank((addr >> 12) & 1)
+        if v == 0:
+            return self.rom_len + (addr & 0x0FFF)
+        return ((v >> 2) * 0x1000) % self.rom_len + (addr & 0x0FFF)
+
+    def chr_writable(self, addr):
+        return self._bank((addr >> 12) & 1) == 0
+
+    def chr_pages(self):
+        n = self.rom_len // 0x400
+        out = set()
+        for r in (0, 1, 2, 4):
+            v = self.regs[r]
+            if v:
+                b = ((v >> 2) * 4) % n
+                out |= {b, b + 1, b + 2, b + 3}
+        return out
+
+    def ppu_fetch(self, addr):
+        a = addr & 0x1FF0
+        if a == 0x1FD0:
+            self.latch = 0
+        elif a == 0x1FE0:
+            self.latch = 1
+
+
+MAPPERS = {0: NROM, 1: MMC1, 2: UxROM, 3: CNROM, 4: MMC3, 7: AxROM, 9: MMC2, 66: GxROM, 71: Camerica, 165: MMC3Latch}
 
 
 # ---------------------------------------------------------------------------
@@ -441,7 +491,7 @@ class PPU:
     def vram_write(self, addr, value):
         addr &= 0x3FFF
         if addr < 0x2000:
-            if self.nes.cart.chr_ram:
+            if self.nes.mapper.chr_writable(addr):
                 self.nes.cart.chr[self.nes.mapper.chr_offset(addr)] = value
         elif addr < 0x3F00:
             self.vram[self._nt_index(addr)] = value
@@ -467,6 +517,7 @@ class PPU:
             else:
                 v = self.buffer
                 self.buffer = self.vram_read(addr)
+                self._touch(addr)
             self.v = (self.v + (32 if self.ctrl & 4 else 1)) & 0x7FFF
             return v
         return self.open_bus
@@ -504,7 +555,16 @@ class PPU:
             self.w = not self.w
         elif reg == 7:
             self.vram_write(self.v, value)
+            self._touch(self.v & 0x3FFF)
             self.v = (self.v + (32 if self.ctrl & 4 else 1)) & 0x7FFF
+
+    def _touch(self, addr):
+        """A $2007 access puts addr on the PPU bus: latch mappers (MMC2,
+        165) see it as they see the PPU's own pattern fetches."""
+        if addr < 0x2000:
+            f = getattr(self.nes.mapper, "ppu_fetch", None)
+            if f is not None:
+                f(addr)
 
 
 class Bus:

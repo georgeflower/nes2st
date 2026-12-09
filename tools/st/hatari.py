@@ -59,6 +59,9 @@ def run(prg, sym, tos, start, end, shot=None, timeout=1200, extra=(), keep_dat=N
     try:
         os.makedirs(os.path.join(work, "hd", "AUTO"))
         shutil.copy(prg, os.path.join(work, "hd", "AUTO", os.path.basename(prg).upper()))
+        dat = os.path.splitext(prg)[0] + ".DAT"     # ROM data kept in a file of its own
+        if os.path.exists(dat):
+            shutil.copy(dat, os.path.join(work, "hd", "AUTO", os.path.basename(dat).upper()))
         frames_off = syms["frames"]
         cmds = os.path.join(work, "cmds.txt")
         with open(cmds, "w") as f:

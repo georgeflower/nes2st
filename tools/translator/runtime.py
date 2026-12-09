@@ -47,6 +47,8 @@ HOOKS = [
                       # unless this is the NMI handler (then nothing)
     "hook_txs",       # after TXS (d6 = new S): in the NMI handler, an S at or
                       # above the one it came in at means it will not return
+    "hook_nmi_now",   # after a $2000 write the traces saw the NMI come in at
+                      # once after (turned on in vblank): run it now if it is on
 ]
 
 KEY_RAM = 0x40

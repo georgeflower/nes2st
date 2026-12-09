@@ -355,7 +355,7 @@ class Translated:
             self._d7(d7 & ~0xFF)
         elif name == "hook_wait" and self.in_nmi:
             pass
-        elif name == "hook_txs":
+        elif name in ("hook_txs", "hook_nmi_now"):
             pass                # (an NMI that never returns is only handled on the ST)
         elif name in YIELDS or name == "hook_wait":
             if name == "hook_wait":

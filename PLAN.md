@@ -713,8 +713,19 @@ New games (Dec 2026):
   switched (the $C000 one through a second bank pointer, as MMC3's $A000),
   code after a mapper write that changes its own window going on in the
   new bank (through the dispatcher), and 8 KB CHR ROM banks.
-- Fire Emblem (Unl, mapper 165, 640 KB): an MMC3 with MMC2-style CHR
-  latches; 640 KB of ROM does not fit in 512 KB. Not planned.
+- Fire Emblem (Unl, mapper 165, 640 KB, the Chinese version): runs, on a
+  1 MB ST (832 KB once loaded; the ROM data in FIREEMBL.DAT, 306 KB
+  packed). The menus match the tracer's pictures exactly; the first map
+  and the dialogue with its Chinese text (drawn into CHR RAM) show right,
+  60 frames a second in Hatari at the title. Found on the way, all
+  generic: $2007 accesses flip the latches; loops waiting for a button
+  let frames pass; "NMI on in vblank" comes in at once where the traces
+  saw it; branches into another switched window go through the
+  dispatcher; a partial row rebuild starts from the row's first tile when
+  latches can switch banks mid-row. Still differing: the portrait's skin
+  colour and one column beside it (timing or sprites, not looked at yet);
+  --compare stops at the first NMI on a stack byte the 6502 pushed with
+  flags the translation does not keep (harmless).
 
 Too big for 512 KB: the build goes on for a 1 MB ST by itself (900 KB
 free, `--big-limit`), unpacked if that fits, and tells the user during the

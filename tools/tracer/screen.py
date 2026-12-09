@@ -39,7 +39,8 @@ class FrameState:
         self.mapper = None
         if not nes.cart.chr_ram and type(nes.mapper).__name__ not in ("NROM", "UxROM", "AxROM"):
             self.mapper = _clone(nes.mapper)
-            self.chr_rom = nes.cart.chr
+            self.chr_rom = (bytes(nes.cart.chr) if isinstance(nes.cart.chr, bytearray)
+                            else nes.cart.chr)     # (CHR RAM next to the ROM: as it is now)
         self.start = nes._frame_start
         self.cycles_per_line = nes.cycles_per_line
 
@@ -67,7 +68,7 @@ def render(st, log):
         st.mapper = first
         _render(st, log)
         start = _clone(m)
-        start.latch = list(first.latch)
+        start.latch = first.latch if isinstance(first.latch, int) else list(first.latch)
         st.mapper = start
     return _render(st, log)
 

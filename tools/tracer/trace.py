@@ -42,6 +42,7 @@ class Tracer:
         self.dropped_returns = defaultdict(int)   # JSR site whose return address was discarded
         self.txs_dropped = defaultdict(int)       # JSR site whose frame a TXS left behind
         self.int_dropped = defaultdict(int)       # TXS site that threw an interrupt's frame away
+        self.nmi_now = defaultdict(int)           # $2000 write site that let the NMI in at once
         self.drop_sites = defaultdict(set)        # instruction -> JSR sites whose frames it dropped (together)
         self.rti_jumps = defaultdict(set)         # RTI that does not return to the interrupted code
         self.interrupts = defaultdict(set)        # "nmi"/"irq" -> handler locations
@@ -245,6 +246,11 @@ class Tracer:
     def _on_io(self, addr, is_write, value):
         key = ("w" if is_write else "r") + f"{addr:04X}"
         self.io[self._current_site()][key] += 1
+        if is_write and addr == 0x2000 and value & 0x80:
+            ppu = self.nes.ppu
+            if not ppu.ctrl & 0x80 and ppu.status & 0x80:
+                # NMI turned on during vblank, the flag not read yet: it comes in now
+                self.nmi_now[self._current_site()] += 1
 
     def _current_site(self):
         # Bus hooks fire mid-instruction, so use the opcode's address.
@@ -275,6 +281,7 @@ class Tracer:
             "dropped_returns": dict(sorted(self.dropped_returns.items())),
             "txs_dropped": dict(sorted(self.txs_dropped.items())),
             "int_dropped": dict(sorted(self.int_dropped.items())),
+            "nmi_now": dict(sorted(self.nmi_now.items())),
             "drop_sites": sets(self.drop_sites),
             "interrupts": sets(self.interrupts),
             "stack_sites": sets(self.stack_sites),
@@ -313,7 +320,7 @@ def merge(a, b):
         out[key] = {k: sorted(v) for k, v in sorted(m.items())}
     out["bank_seq"] = a.get("bank_seq", []) + b.get("bank_seq", [])
     for key in ("dropped_returns", "bank_frames", "nmi_loops", "chr_frames", "txs_dropped",
-                "int_dropped"):
+                "int_dropped", "nmi_now"):
         m = dict(a.get(key, {}))
         for k, v in b.get(key, {}).items():
             m[k] = m.get(k, 0) + v

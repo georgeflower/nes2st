@@ -226,16 +226,30 @@ def main(argv=None):
     data = prog.prg_bytes()
     os.makedirs(args.out_dir, exist_ok=True)
     disk = args.disk or next_disk_name(args.out_dir, args.prefix)
+    dat_name, dat = None, None
     try:
         img = make_disk({f"AUTO/{name}": data})
-    except DiskError as e:
-        sys.exit(f"disk image failed: {e}")
+    except DiskError:
+        # too big for the floppy as one file: the ROM data goes in a packed
+        # file of its own, read in when the program starts
+        dat_name = name[:-4] + ".DAT"
+        data, dat = prog.rom_outside(dat_name)
+        log.info(f"Note: the program is too big for a 720 KB disk as one file; its ROM "
+                 f"data goes in {dat_name} ({len(dat) // 1024} KB packed), which the program "
+                 f"reads in when it starts (keep it next to {name})")
+        try:
+            img = make_disk({f"AUTO/{name}": data, f"AUTO/{dat_name}": dat})
+        except DiskError as e:
+            sys.exit(f"disk image failed: {e}")
     dpath = os.path.join(args.out_dir, disk)
     with open(dpath, "wb") as f:
         f.write(img)
     ppath = os.path.join(args.out_dir, name)
     with open(ppath, "wb") as f:
         f.write(data)
+    if dat is not None:
+        with open(os.path.join(args.out_dir, dat_name), "wb") as f:
+            f.write(dat)
     spath = os.path.splitext(ppath)[0] + ".sym"
     with open(spath, "w") as f:
         for k, v in sorted(prog.syms.items(), key=lambda kv: kv[1]):

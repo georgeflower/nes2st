@@ -782,3 +782,44 @@ class NmiRestartTest(unittest.TestCase):
         ok, n, lines, h = compare_run(rom, trn, 15, lambda f: 0, log)
         self.assertTrue(ok, "\n".join(lines))
         self.assertEqual(n, 15)
+
+
+class RomOutsideTest(unittest.TestCase):
+    def test_dat_file_holds_the_rom_data(self):
+        from tools.st.lz import unpack
+        rom = picture_rom()
+        prog = build_program(rom, trace_of(rom, 10))
+        data, dat = prog.rom_outside("GAME.DAT")
+        code_len = (prog.info["code"] + 3) & ~3
+        magic, tlen, dlen, blen = struct.unpack(">HIII", data[:14])
+        self.assertEqual(tlen, code_len)
+        self.assertEqual(blen, prog.bss_len + len(prog.text) - code_len)
+        out, i = b"", 0
+        while i < len(dat):
+            n = int.from_bytes(dat[i:i + 4], "big")
+            want = min(0x4000, len(prog.text) - code_len - len(out))
+            out += unpack(dat[i + 4:i + 4 + n], want)
+            i += 4 + n
+        self.assertEqual(out, prog.text[code_len:])
+        flag = prog.syms["rom_flag"]
+        self.assertEqual(data[28 + flag:28 + flag + 2], b"\x00\x01")
+
+
+class Mapper165TracerTest(unittest.TestCase):
+    def test_latch_and_chr_ram(self):
+        from tools.tracer.nes import MMC3Latch, Cartridge
+        rom = bytearray(ines([bytes(0x4000)] * 2, mapper=165))
+        rom[5] = 4
+        rom = bytes(rom) + b"".join(bytes([b]) * 0x2000 for b in range(4))
+        cart = Cartridge(rom)
+        m = MMC3Latch(cart)
+        for r, v in ((0, 0), (1, 4), (2, 8), (4, 12)):
+            m.write(0x8000, r, False)
+            m.write(0x8001, v, False)
+        self.assertTrue(m.chr_writable(0x0123))          # R0 = 0: CHR RAM
+        self.assertEqual(cart.chr[m.chr_offset(0x1000)], 1)   # R2 = 8 -> 4 KB bank 2 (8 KB bank 1)
+        m.ppu_fetch(0x1FE3)                                # tile $FE of $1000: latch FE
+        self.assertEqual(cart.chr[m.chr_offset(0x0000)], 0)   # R1 = 4 -> 4 KB bank 1
+        self.assertEqual(cart.chr[m.chr_offset(0x1000)], 1)   # R4 = 12 -> 4 KB bank 3
+        m.ppu_fetch(0x0FD3)                                # the $0000 table does not count
+        self.assertFalse(m.chr_writable(0x0000))

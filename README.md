@@ -118,7 +118,10 @@ frames from the same point, so a movie can drift out of step with the game;
 `--input-offset 1` (or `-1`) moves the input a frame later (or earlier).
 
 Supported mappers so far: NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3 (4),
-AxROM (7), MMC2 (9), GxROM (66), Camerica/Codemasters (71). MMC3's scanline IRQ is counted once a rendered line.
+AxROM (7), MMC2 (9), GxROM (66), Camerica/Codemasters (71), and 165 (an
+unlicensed MMC3 with an MMC2-style CHR latch and 4 KB of CHR RAM: Fire
+Emblem's Chinese version). A CPU access through $2007 to $0FD8, $1FD8 (MMC2)
+or $1FD0/$1FE0 (165) flips the latch, as the PPU's own fetches do. MMC3's scanline IRQ is counted once a rendered line.
 The pictures (`--shots`) fetch CHR through a copy of the mapper fed the
 mapper writes of the frame, so CHR bank switches (and MMC2's latches) show.
 
@@ -291,6 +294,11 @@ What the program does on the ST:
   not fit a 512 KB ST ... Building it for a 1 MB ST instead", and again at
   the end next to the memory total. If it does not fit 1 MB either, the
   build warns that it will not load.
+  A program too big for a 720 KB disk as one file keeps its ROM data in a
+  file of its own (NAME.DAT, packed in 16 KB blocks, next to NAME.PRG in
+  AUTO): its place is part of the BSS (the same addresses), and the program
+  reads it in when it starts (from its own folder, else \AUTO). Without the
+  file it says so and waits for a key.
   (Traces made before `nmi_loops` and `rts_returns` were added still
   work, but games like Kid Icarus need new ones.) A bank the game maps in
   more than a quarter of the traced frames is never packed. With the
@@ -340,6 +348,19 @@ What the program does on the ST:
   Machines' title). Mappers 0, 1 (MMC1), 2, 4 (MMC3), 9 (MMC2) and 71
   (Camerica: like UxROM, bank register at $C000-$FFFF; $9000-$9FFF picks a
   one-screen nametable, as Fire Hawk does).
+- Mapper 165: MMC3 PRG banks with the MMC2 CHR code, one latch for both
+  halves (tiles $FD/$FE of the $1000 table only, the tile itself already
+  from the new bank); 4 KB CHR registers made from the 1 KB values, 0 =
+  the CHR RAM (kept after the ROM banks, the only bank $2007 writes go to).
+  Its scanline IRQ is not done (Fire Emblem turns it off).
+- A $2000 write the traces saw let the NMI in at once (turned on during
+  vblank before $2002 was read; `nmi_now`) runs the NMI handler right
+  after it (`hook_nmi_now`).
+- A loop that reads the controller directly and goes round (waiting for a
+  button, often with the NMI off) lets a frame pass each time round; the
+  8-times loop that shifts the buttons in is left alone.
+- Code that branches or runs on into another switched window (from $9FFF
+  into $A000) goes through the dispatcher, which picks the bank mapped there.
 - An NMI handler that never returns (Codemasters games: it sets S back to
   a value the main loop saved, then jumps into the main loop): the traces
   show the TXS throwing the interrupt's frame away (`int_dropped`), calls

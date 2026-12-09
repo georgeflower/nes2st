@@ -186,7 +186,8 @@ class StSource:
         self.wram = wram              # False: the board has no RAM at $6000 (none kept)
         # CHR ROM switched in 4 KB (MMC2) banks: the pictures are drawn
         # straight from the whole CHR ROM, through the banks in effect
-        self.chr_banked = (not chr_ram) and mapper in (4, 9)
+        self.chr_banked = (not chr_ram) and mapper in (4, 9, 165)
+        self.prg3 = mapper in (4, 165)   # MMC3 PRG banks (8 KB, $8000 and $A000 switched)
         self.chr_banks = 32           # 4 KB CHR banks (set by the builder)
         self.chr_units = 32           # CHR banks as the builder lays them out (4 or 1 KB)
         self.chr_plan = None          # {"cold": [4 KB banks kept packed], "slots": n}
@@ -256,9 +257,26 @@ class StSource:
     def _chr_marks_banked(self):
         if self.mapper == 4:
             return self._chr_marks_mmc3()
+        mask = (1 << (self.chr_banks - 1).bit_length()) - 1
         return {
-            "BS_BASE": "    bsr.w   bg_pages\n    lea     bg_pg,a2",
-            "BS_TILE": """    move.w  d4,d0
+            # (from the row's first tile, even when only some changed: a
+            # $FD/$FE tile before them may have switched the bank)
+            "BS_BASE": "    add.w   d6,d7\n    moveq   #0,d6\n    lea     tiles,a3\n"
+                       "    bsr.w   bg_pages\n    lea     bg_pg,a2",
+            "BS_TILE": ("""    cmpi.b  #$FD,d4
+    bcs.s   .nl
+    cmpi.b  #$FF,d4
+    beq.s   .nl
+    bsr.w   bg_latch            ; (165: from its first byte, the tile itself too)
+.nl:
+    move.w  d4,d0
+    lsr.w   #6,d0
+    lsl.w   #2,d0
+    move.l  0(a2,d0.w),a5
+    move.w  d4,d0
+    andi.w  #63,d0
+    lsl.w   #4,d0
+    adda.w  d0,a5""" if self.mapper == 165 else """    move.w  d4,d0
     lsr.w   #6,d0
     lsl.w   #2,d0
     move.l  0(a2,d0.w),a5
@@ -271,7 +289,7 @@ class StSource:
     cmpi.b  #$FF,d4
     beq.s   .nl
     bsr.w   bg_latch            ; MMC2: the tiles after it use the other bank
-.nl:""",
+.nl:"""),
             "BS_BLANK": "(a2)",
             "KHI_LAT": """    move.w  kh_y,d0             ; the latches at the row's first line
     lea     lat_line,a0
@@ -284,7 +302,7 @@ class StSource:
             "SC_KB": "    move.w  sc_kb,d0\n    lsl.w   #8,d0\n    or.w    d0,d2\n",
             "SC_SRC": "    move.l  sc_ptr,a2",
             "VP_CHR": "    bra.w   chr_ptr",
-            "CHR_MASK": f"${self.chr_banks - 1:02X}",
+            "CHR_MASK": f"${mask:02X}",
             "RG_TOP": "",
             "RG_BOT": "",
             "IRQ_RUN": "",
@@ -311,6 +329,9 @@ class StSource:
         chr_copy = ""
         if self.chr_banked and self.mapper == 4:
             chr_copy = "    bsr.w   chr_init"
+        elif self.chr_banked and self.mapper == 165:
+            chr_copy = """    clr.b   lat_start           ; the latch starts on FD
+    bsr.w   chr_init"""
         elif self.chr_banked:
             chr_copy = """    move.b  #3,lat_start         ; MMC2 latches start on FE
     bsr.w   chr_init"""
@@ -441,7 +462,7 @@ ikbd_send:                      ; d0.b -> keyboard processor
     move.l  #$FD,d6"""
         else:
             bank_start = f"    lea     prg+{bank0 * self.U},a3"
-        if self.mapper == 4:
+        if self.prg3:
             bank_start += f"""
     moveq   #{m.prg_offset(0xA000) // self.U},d6
     bsr.w   set_bank2"""
@@ -450,6 +471,7 @@ ikbd_send:                      ; d0.b -> keyboard processor
 ; start-up
 ; ---------------------------------------------------------------------------
 start:
+{"" if self.test else "    bsr.w   load_rom"}
 {os_in}
     move.l  #screens+255,d0
     andi.l  #$FFFFFF00,d0
@@ -491,6 +513,7 @@ start:
     move.l  sp,main_sp          ; the main thread's stack, for an NMI that never returns
 {self.entry("reset", "jmp")}
 
+{"" if self.test else LOAD_ROM}
 clear_bss:
     lea     bss_start,a0
     move.l  #bss_longs,d0
@@ -634,7 +657,10 @@ hook_wait:                      ; a loop waiting on RAM the NMI changes went rou
 hook_vblank:
     tst.b   in_nmi
     bne.s   nmi_waits
+    bclr    #7,ppu_status       ; the flag is still up (hook_nmi_now): no wait
+    bne.s   .up
     bsr.w   frame_pass
+.up:
     move.b  #$80,d7
     rts
 
@@ -666,6 +692,27 @@ hook_s0_clear:
     sf      phase
     clr.b   d7
     rts
+; hook_nmi_now: after a $2000 write where the traces saw the NMI come in
+; at once (turned on during vblank, before the flag was read): the NMI
+; handler runs now, if the write turned it on
+hook_nmi_now:
+    tst.b   in_nmi
+    bne.s   .r
+    btst    #7,ppu_ctrl
+    beq.s   .r
+    movem.l d0-d7/a0-a6,-(sp)
+    st      phase
+    st      in_nmi
+    bset    #7,ppu_status       ; (the vblank flag stays up until read)
+    move.b  d6,nmi_s
+    subq.b  #3,d6
+{self.entry("nmi", "jsr")}
+{"    bsr.w   test_nmi_done" if self.test else ""}
+    sf      in_nmi
+    movem.l (sp)+,d0-d7/a0-a6
+.r:
+    rts
+
 ; hook_txs: after TXS. In the NMI handler, a stack pointer at or above the
 ; one the NMI came in at throws away what the NMI interrupted: the handler
 ; will not return (some games restart their main loop from the NMI). The
@@ -696,7 +743,21 @@ hook_txs:
     # ------------------------------------------------------------------------
     def ppu(self):
         pad_hook = "    bsr.w   test_pad\n" if self.test else ""
-        chr_write = "" if self.chr_ram else "    bra.w   .w7i      ; CHR ROM" 
+        chr_write = "" if self.chr_ram else "    bra.w   .w7i      ; CHR ROM"
+        lat_r = lat_w = ""
+        if self.chr_banked and self.mapper in (9, 165):
+            # the CPU's $2007 accesses to the pattern tables flip the latch too
+            lat_r = """    move.w  ppu_v,d6
+    andi.w  #$3FFF,d6
+    bsr.w   lat_touch"""
+            lat_w = """    move.w  d5,d6
+    bsr.w   lat_touch"""
+        if self.mapper == 165:
+            chr_write = f"""    cmpa.l  #chrbank{self.chr_banks - 1},a0   ; only the CHR RAM bank takes writes
+    bcs.w   .w7i
+    cmpa.l  #chrbank{self.chr_banks - 1}+4096,a0
+    bcc.w   .w7i
+    addq.w  #1,chr_gen"""
         return f"""
 ; ---------------------------------------------------------------------------
 ; PPU registers, controller, OAM DMA
@@ -783,6 +844,7 @@ io_read:                        ; saves d6; .r4 and .r7 save a0 too
     move.b  ppu_buf,d7
     bsr.w   vram_ptr
     move.b  (a0),ppu_buf
+{lat_r}
     bra.s   .r7i
 .r7p:
     bsr.w   vram_ptr
@@ -945,6 +1007,7 @@ io_write:                       ; saves d5-d6; paths that use a0/a1 save them to
     andi.w  #$3FFF,d6
     move.w  d6,d5
     bsr.w   vram_ptr
+{lat_w}
     cmpi.w  #$3F00,d5
     bcs.s   .w7n
     move.b  d7,d5               ; palette
@@ -1131,7 +1194,7 @@ bank_get:
     move.b  0(a0,d1.w),d3       ; (not one a window shows)
     cmp.b   0(a6),d3
     beq.s   .older
-{"    cmp.b   16(a6),d3" + chr(10) + "    beq.s   .older" if self.mapper == 4 else ""}
+{"    cmp.b   16(a6),d3" + chr(10) + "    beq.s   .older" if self.prg3 else ""}
     move.w  d1,d3
     add.w   d3,d3
     cmp.w   0(a1,d3.w),d2
@@ -1393,7 +1456,10 @@ chr_fix:
 chr_fix:
     rts
 """
-        return CHR_BANK_CODE + fix + self._chr_common(n)
+        code = CHR_BANK_CODE
+        if self.mapper == 165:
+            code = latch165(code)
+        return code + fix + self._chr_common(n)
 
     def _chr_common(self, n):
         cold = set(self.chr_plan["cold"]) if self.chr_plan else set()
@@ -1491,7 +1557,7 @@ mir_tab:
     dc.w 0,0,0,0, $400,$400,$400,$400, 0,$400,0,$400, 0,0,$400,$400
 """
         tail = tail.replace("{set_bank}", self.set_bank_code(nmask))
-        if self.mapper == 4 and self.bank_plan:
+        if self.prg3 and self.bank_plan:
             tail += f"""
 ; set_bank2: d6.b = 8 KB bank at $A000 -> bank2_ptr, VARS
 set_bank2:
@@ -1503,7 +1569,7 @@ set_bank2:
     move.l  (sp)+,a3
     rts
 """
-        elif self.mapper == 4:
+        elif self.prg3:
             tail += f"""
 ; set_bank2: d6.b = 8 KB bank at $A000 -> bank2_ptr, VARS. Uses a0.
 set_bank2:
@@ -1678,6 +1744,27 @@ mmc1_apply:
             body = MMC2_WRITE
         elif self.mapper == 4:
             body = MMC3_WRITE
+        elif self.mapper == 165:
+            n = self.chr_banks - 1          # the 4 KB of CHR RAM: the bank after the ROM
+            body = MMC3_WRITE.replace(""".chr:
+    lea     chr_regs,a0
+    move.b  d7,0(a0,d5.w)""", f""".chr:                           ; R0, R1, R2, R4 -> $0000 FD, FE, $1000 FD, FE
+    lea     m165_reg,a0
+    move.b  0(a0,d5.w),d5
+    bmi.s   .out
+    move.b  #{n},d6             ; 0: CHR RAM
+    tst.b   d7
+    beq.s   .cset
+    move.b  d7,d6
+    lsr.b   #2,d6               ; 1 KB bank number -> 4 KB
+    andi.b  #{n - 1},d6
+.cset:
+    lea     chr_regs,a0
+    move.b  d6,0(a0,d5.w)""") + """m165_reg:
+    dc.b    0, 1, 2, -1, 3, -1
+    even
+"""
+            body = body.replace(".s   .out", ".w   .out")
         else:   # NROM, CNROM (CHR banks are not handled)
             body = """mapper_write:
     movem.l (sp)+,a0-a1
@@ -4252,6 +4339,35 @@ spr_page:
     movem.l (sp)+,d0-d1/a1
     rts
 
+; lat_touch: d6.w = a PPU address the CPU just read or wrote through $2007:
+; the latches see it as they see the PPU's own fetches. Keeps d6.
+lat_touch:
+    move.w  d6,-(sp)
+    cmpi.w  #$2000,d6
+    bcc.s   .r
+    cmpi.w  #$0FD8,d6
+    beq.s   .l0fd
+    cmpi.w  #$0FE8,d6
+    beq.s   .l0fe
+    andi.w  #$1FF8,d6
+    cmpi.w  #$1FD8,d6
+    beq.s   .l1fd
+    cmpi.w  #$1FE8,d6
+    bne.s   .r
+    bset    #1,lat_start
+    bra.s   .r
+.l1fd:
+    bclr    #1,lat_start
+    bra.s   .r
+.l0fd:
+    bclr    #0,lat_start
+    bra.s   .r
+.l0fe:
+    bset    #0,lat_start
+.r:
+    move.w  (sp)+,d6
+    rts
+
 ; lat_pass: the latches at the start of every line of this frame
 ; (lat_line), from the tiles $FD/$FE the background fetches and the
 ; sprites with them; lat_start carries the state from frame to frame
@@ -4521,6 +4637,245 @@ spr_trig:
     lea     strig,a0
     rts
 """
+
+
+# A program too big for a floppy keeps its ROM data in a file next to it
+# (build.py: Program.rom_outside): the data's place is then part of the BSS
+# (same addresses), rom_flag is set, and the file is read in at the start:
+# blocks of [packed length (long), LZ data that unpacks to 16 KB (the last
+# block: what is left)].
+LOAD_ROM = """
+; load_rom: the ROM data from the .DAT file, when the build put it there
+load_rom:
+    tst.w   rom_flag
+    bne.s   .go
+    rts
+.go:
+    lea     rom_path1,a0        ; next to the program (the current folder)...
+    bsr.w   .open
+    bpl.s   .opened
+    lea     rom_path2,a0        ; ... or in \\AUTO
+    bsr.w   .open
+    bmi.w   .fail
+.opened:
+    move.w  d0,d7               ; file handle (GEMDOS keeps d3-d7/a3-a6)
+    lea     romdata,a4
+    move.l  rom_len,d6
+.blk:
+    tst.l   d6
+    ble.s   .done
+    move.l  #rom_blk,-(sp)
+    move.l  #4,-(sp)
+    move.w  d7,-(sp)
+    move.w  #$3F,-(sp)          ; Fread
+    trap    #1
+    lea     12(sp),sp
+    cmpi.l  #4,d0
+    bne.s   .bad
+    move.l  #bgbuf,-(sp)
+    move.l  rom_blk,-(sp)
+    move.w  d7,-(sp)
+    move.w  #$3F,-(sp)
+    trap    #1
+    lea     12(sp),sp
+    cmp.l   rom_blk,d0
+    bne.s   .bad
+    move.l  #16384,d2
+    cmp.l   d6,d2
+    bls.s   .full
+    move.l  d6,d2
+.full:
+    sub.l   d2,d6
+    lea     bgbuf,a0
+    movea.l a4,a1
+    adda.l  d2,a4
+    bsr.w   ld_unp
+    bra.s   .blk
+.done:
+    move.w  d7,-(sp)
+    move.w  #$3E,-(sp)          ; Fclose
+    trap    #1
+    addq.l  #4,sp
+    rts
+.bad:
+    move.w  d7,-(sp)
+    move.w  #$3E,-(sp)
+    trap    #1
+    addq.l  #4,sp
+.fail:
+    move.l  #rom_msg,-(sp)
+    move.w  #9,-(sp)            ; Cconws
+    trap    #1
+    addq.l  #6,sp
+    move.w  #1,-(sp)            ; Cconin: wait for a key
+    trap    #1
+    addq.l  #2,sp
+    clr.w   -(sp)               ; Pterm0
+    trap    #1
+.open:
+    clr.w   -(sp)               ; Fopen(name, read only)
+    move.l  a0,-(sp)
+    move.w  #$3D,-(sp)
+    trap    #1
+    addq.l  #8,sp
+    tst.l   d0
+    rts
+
+; ld_unp: as lz_unp: a0 = packed data, a1 = where to, d2.w = bytes
+ld_unp:
+.tok:
+    moveq   #0,d0
+    move.b  (a0)+,d0
+    bmi.s   .copy
+    sub.w   d0,d2
+    subq.w  #1,d2
+.lit:
+    move.b  (a0)+,(a1)+
+    dbra    d0,.lit
+    tst.w   d2
+    bgt.s   .tok
+    rts
+.copy:
+    moveq   #0,d1
+    cmpi.b  #$C0,d0
+    bcc.s   .far
+    andi.w  #$3F,d0
+    addq.w  #1,d0
+    move.b  (a0)+,d1
+    bra.s   .go
+.far:
+    andi.w  #$3F,d0
+    addq.w  #2,d0
+    move.b  (a0)+,d1
+    lsl.w   #8,d1
+    move.b  (a0)+,d1
+.go:
+    addq.l  #1,d1
+    move.l  a1,a2
+    suba.l  d1,a2
+    sub.w   d0,d2
+    subq.w  #1,d2
+.cp:
+    move.b  (a2)+,(a1)+
+    dbra    d0,.cp
+    tst.w   d2
+    bgt.s   .tok
+    rts
+
+rom_flag:
+    dc.w    0                   ; (set by the build)
+rom_len:
+    dc.l    0
+rom_blk:
+    dc.l    0
+rom_path1:
+    dc.l    0,0,0,0
+rom_path2:
+    dc.l    0,0,0,0,0,0
+rom_msg:
+@@ROM_MSG@@
+    even
+"""
+_msg = b"Cannot read the game's .DAT file (it goes next to the program).\r\nPress a key.\r\n\0"
+LOAD_ROM = LOAD_ROM.replace("@@ROM_MSG@@", "\n".join(
+    "    dc.b    " + ",".join(str(b) for b in _msg[i:i + 16]) for i in range(0, len(_msg), 16)))
+
+
+def latch165(code):
+    """Mapper 165: one latch for both halves, set only by tiles $FD/$FE of
+    the $1000 pattern table. The MMC2 code with both latch bits moved
+    together (0: FD, 3: FE)."""
+    def sub(old, new):
+        nonlocal code
+        if old not in code:
+            raise ValueError("latch165: the MMC2 code changed: " + old.splitlines()[0])
+        code = code.replace(old, new)
+    sub("""    moveq   #0,d0
+    btst    #4,rg_ctrl
+    beq.s   .h
+    moveq   #1,d0
+.h:
+    move.b  bg_lst,d1
+    bclr    d0,d1
+    cmpi.b  #$FE,d4
+    bne.s   .fd
+    bset    d0,d1
+.fd:
+    move.b  d1,bg_lst""", """    move.b  bg_lst,d1
+    btst    #4,rg_ctrl          ; only the $1000 table sets the latch
+    beq.s   bg_fill
+    moveq   #0,d1
+    cmpi.b  #$FE,d4
+    bne.s   .fd
+    moveq   #3,d1
+.fd:
+    move.b  d1,bg_lst""")
+    sub("""    moveq   #1,d0               ; the half the background uses
+    tst.b   d3
+    bne.s   .h1
+    move.w  d4,d0               ; $0000: only $0FD8/$0FE8, the tile's first line
+    andi.w  #$7000,d0
+    bne.s   .se
+    moveq   #0,d0
+.h1:
+    bclr    d0,d7
+    cmpi.b  #$FE,d6
+    bne.s   .se
+    bset    d0,d7""", """    tst.b   d3                  ; only the $1000 table sets the latch
+    beq.s   .se
+    moveq   #0,d7
+    cmpi.b  #$FE,d6
+    bne.s   .se
+    moveq   #3,d7""")
+    sub("""    move.b  2(a0),d2
+    bclr    d2,d7
+    tst.b   3(a0)
+    beq.s   .se1
+    bset    d2,d7""", """    moveq   #0,d7
+    tst.b   3(a0)
+    beq.s   .se1
+    moveq   #3,d7""")
+    sub("""    move.b  2(a0),d0
+    bclr    d0,d7
+    tst.b   3(a0)
+    beq.s   .se3
+    bset    d0,d7""", """    moveq   #0,d7
+    tst.b   3(a0)
+    beq.s   .se3
+    moveq   #3,d7""")
+    sub("""    cmpi.w  #$0FD8,d6
+    beq.s   .l0fd
+    cmpi.w  #$0FE8,d6
+    beq.s   .l0fe
+    andi.w  #$1FF8,d6
+    cmpi.w  #$1FD8,d6
+    beq.s   .l1fd
+    cmpi.w  #$1FE8,d6
+    bne.s   .r
+    bset    #1,lat_start
+    bra.s   .r
+.l1fd:
+    bclr    #1,lat_start
+    bra.s   .r
+.l0fd:
+    bclr    #0,lat_start
+    bra.s   .r
+.l0fe:
+    bset    #0,lat_start""", """    andi.w  #$1FF0,d6           ; $1FD0-$1FDF: FD, $1FE0-$1FEF: FE
+    cmpi.w  #$1FD0,d6
+    bne.s   .fe
+    clr.b   lat_start
+    bra.s   .r
+.fe:
+    cmpi.w  #$1FE0,d6
+    bne.s   .r
+    move.b  #3,lat_start""")
+    sub(""".add:
+    move.l  a1,a2""", """.add:
+    tst.b   d2                  ; (sprites from the $0000 table: no)
+    beq.s   .n
+    move.l  a1,a2""")
+    return code
 
 
 # the code at the @@...@@ marks when the CHR is RAM or one 8 KB ROM bank

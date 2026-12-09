@@ -78,6 +78,8 @@ class Translator:
         self._polls()
         self._dispatch_set()
         self.rts_trick = {parse_loc(s) for s in an.trace.get("rts_jumps", {})}
+        # $2000 writes the traces saw the NMI come in at once after
+        self.nmi_now = {parse_loc(s) for s in an.trace.get("nmi_now", {})}
         self.rti_trick = {parse_loc(s) for s in an.trace.get("rti_jumps", {})}
         self.ram_changed = {parse_loc(s) for s in an.trace.get("ram_code_changed", [])}
         self._mmc1_runs()
@@ -129,9 +131,44 @@ class Translator:
                 if nxt.mn in BRANCHES:
                     self.idle_branch.add(nxt.loc)
                     break
-        self.wait_branch = self._read_only_loops()
+        self.wait_branch = self._read_only_loops() | self._pad_loops()
         self.wait_jump = set()
         self._nmi_flag_loops()
+
+    def _pad_loops(self):
+        """Backward branches round a loop that reads the controller ($4016,
+        $4017) directly: waiting for a button. On the NES frames go by
+        while it goes round (often with the NMI off); here the buttons only
+        change between frames, so it lets a frame pass each time round."""
+        an = self.an
+        out = set()
+        for l, ins in an.instrs.items():
+            if ins.mn not in BRANCHES or l in self.idle_branch:
+                continue
+            tgt = an.resolve(l, ins.target()) if l[0].startswith("b") else (l[0], ins.target())
+            if tgt is None or tgt[0] != l[0] or not (l[1] - 96 <= tgt[1] < l[1]):
+                continue
+            prev = None
+            loc = tgt
+            while loc[1] < l[1]:
+                i = an.instrs.get(loc)
+                if i is None:
+                    break
+                prev = i
+                loc = (loc[0], loc[1] + i.length)
+            if prev is None or prev.mn in ("DEX", "DEY", "INX", "INY", "CPX", "CPY", "DEC", "INC"):
+                continue        # counting: the loop that shifts the 8 buttons in
+            loc = tgt
+            while loc[1] < l[1]:
+                i = an.instrs.get(loc)
+                if i is None:
+                    break
+                if i.mode in (ABS, ABSX, ABSY) and i.operand in (0x4016, 0x4017) \
+                        and not i.mn.startswith("ST"):
+                    out.add(l)
+                    break
+                loc = (loc[0], loc[1] + i.length)
+        return out
 
     READ_ONLY = {"LDA", "LDX", "LDY", "CMP", "CPX", "CPY", "BIT", "AND", "ORA", "EOR",
                  "ADC", "SBC", "TAX", "TAY", "TXA", "TYA", "CLC", "SEC", "NOP"}
@@ -309,7 +346,8 @@ class Translator:
     def lbl(self, loc):
         """Label for a code location, making a stub if there is no code."""
         if loc is None:
-            raise TranslateError("no target")
+            raise TranslateError("a jump or fall-through into a switched window whose bank "
+                                 "is not known here (code running over a bank's end?)")
         name = loc_label(loc)
         if loc not in self.an.instrs or loc in self.omit:
             self.stubs[name] = loc[1]
@@ -568,6 +606,8 @@ class Translator:
             return self.nz(r, F, free, True)
         if mn in ("STA", "STX", "STY"):
             self.store(ins, REG[mn[2]])
+            if ins.loc in self.nmi_now:
+                self.o("jsr hook_nmi_now")
             return {}
         if mn in ("TAX", "TAY", "TXA", "TYA"):
             s, d = REG[mn[1]], REG[mn[2]]
@@ -835,6 +875,15 @@ class Translator:
             self.o(test)
         if not when_set:
             cond = INVERT[cond]
+        if tgt is None:
+            # into another switched window (code crossing from $9FFF into
+            # $A000, as a rule): the bank there is known at run time only
+            self.warn(ins.loc, f"{ins.text()}: target bank unknown; chosen at run time")
+            self.o(f"b{INVERT[cond]}.s .nbr")
+            self.o(f"move.w #{h16(ins.target())},d7")
+            self.o("jmp dispatch")
+            self.lines.append(".nbr:")
+            return
         label = self.lbl(tgt)
         if ins.loc in self.idle_branch or ins.loc in self.wait_branch:
             # a wait for the NMI: when it goes round, let a frame pass first
@@ -1228,7 +1277,13 @@ class Translator:
                     ccr = {}
             if falls:
                 fl = self.fall_loc(ins)
-                if fl != nxt:
+                if fl is None:      # runs on into another switched window
+                    self.warn(l, "code runs on into another switched window; its bank "
+                                 "is chosen at run time")
+                    self.o(f"move.w #{h16((l[1] + ins.length) & 0xFFFF)},d7")
+                    self.o("jmp dispatch")
+                    ccr = {}
+                elif fl != nxt:
                     self.o(f"jmp {self.lbl(fl)}")
                     ccr = {}
             self._track_a0(out[start:])

@@ -65,6 +65,31 @@ romdata:""", f'    incbin  "{os.path.basename(rom_file)}"']
         hdr = struct.pack(">HIIIIIIH", 0x601A, len(self.text), 0, self.bss_len, 0, 0, 0, 0)
         return hdr + self.text + reloc_table(self.relocs)
 
+    def rom_outside(self, dat_name):
+        """For a program too big for a floppy: the same program with its ROM
+        data in a file of its own (`dat_name`, 8.3), packed in 16 KB blocks.
+        The data's place becomes part of the BSS (the same addresses) and
+        the program reads the file in when it starts (load_rom). Returns
+        (program file bytes, .DAT file bytes)."""
+        from .lz import pack
+        code_len = (self.info["code"] + 3) & ~3
+        rom = self.text[code_len:]
+        text = bytearray(self.text[:code_len])
+
+        def put(name, data):
+            a = self.syms[name]
+            text[a:a + len(data)] = data
+        put("rom_flag", b"\x00\x01")
+        put("rom_len", struct.pack(">I", len(rom)))
+        put("rom_path1", dat_name.encode("ascii") + b"\0")
+        put("rom_path2", b"\\AUTO\\" + dat_name.encode("ascii") + b"\0")
+        dat = bytearray()
+        for i in range(0, len(rom), 0x4000):
+            blk = pack(rom[i:i + 0x4000])
+            dat += struct.pack(">I", len(blk)) + blk
+        hdr = struct.pack(">HIIIIIIH", 0x601A, len(text), 0, len(rom) + self.bss_len, 0, 0, 0, 0)
+        return hdr + bytes(text) + reloc_table(self.relocs), bytes(dat)
+
 
 def reloc_table(offsets):
     if not offsets:
@@ -138,7 +163,7 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
     region = region or (trace or {}).get("region") or "pal"
     nes = NES(rom)
     cart = nes.cart
-    if cart.mapper not in (0, 1, 2, 3, 4, 7, 9, 71):
+    if cart.mapper not in (0, 1, 2, 3, 4, 7, 9, 71, 165):
         raise BuildError(f"mapper {cart.mapper} is not supported by the ST runtime")
     if cart.four_screen:
         raise BuildError("four-screen nametables are not supported")
@@ -163,7 +188,7 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
     if bank_plan is None and mem_limit and not test and need > mem_limit * 1024:
         # (packing CHR afterwards saves some more: leave the PRG banks that)
         chr_more = 0
-        if chr_plan is None and cart.mapper in (4, 9) and not cart.chr_ram:
+        if chr_plan is None and cart.mapper in (4, 9, 165) and not cart.chr_ram:
             full = choose_chr_plan(an, cart, need, 0, log)
             chr_more = full["saved"] if full else 0
         plan = choose_bank_plan(an, cart, need, mem_limit * 1024 + chr_more, bank_slots, log)
@@ -176,7 +201,7 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
         else:
             plan = None
     if chr_plan is None and mem_limit and not test and prog.info["memory"] > mem_limit * 1024 \
-            and cart.mapper in (4, 9) and not cart.chr_ram:
+            and cart.mapper in (4, 9, 165) and not cart.chr_ram:
         before = prog.info["memory"]
         cplan = choose_chr_plan(an, cart, before, mem_limit * 1024, log)
         if cplan:
@@ -235,7 +260,9 @@ def choose_chr_plan(an, cart, need, limit, log):
     pages = {int(k): v for k, v in (an.trace.get("chr_frames") or {}).items()}
     use = {b: max(pages.get(b * k1 + k, 0) for k in range(k1)) for b in range(nchr)}
     frames = an.trace.get("frames") or 1
-    cands = sorted((b for b in range(nchr) if use[b] * 4 <= frames), key=lambda b: (use[b], b))
+    ram = nchr - 1 if cart.mapper == 165 else None     # (its CHR RAM, after the ROM)
+    cands = sorted((b for b in range(nchr) if use[b] * 4 <= frames and b != ram),
+                   key=lambda b: (use[b], b))
     size = need + nslots * cu
     cold, packed = [], {}
     for b in cands:
@@ -291,7 +318,7 @@ def choose_bank_plan(an, cart, need, limit, slots, log):
     at once; the choice with the fewest unpacks wins."""
     U = an.U
     nbanks = len(cart.prg) // U
-    if cart.mapper not in (1, 2, 4, 9, 71) or nbanks <= 2:
+    if cart.mapper not in (1, 2, 4, 9, 71, 165) or nbanks <= 2:
         log.info("Warning: " + f"the program needs {need // 1024} KB; packing banks is only done for "
                  f"MMC1, UxROM, Camerica, MMC2 and MMC3 games")
         return None
@@ -374,7 +401,7 @@ def _assemble(cart, nes, tr, entries, game_src, kw, plan, log, chr_plan=None):
 
     def layout(base, code_len):
         code_len = (code_len + 3) & ~3
-        syms = {"chr_rom": base + code_len + len(prg)}
+        syms = {"chr_rom": base + code_len + len(prg), "romdata": base + code_len}
         a = base + code_len
         for b, blob in enumerate(blobs):
             syms[f"bank{b}"] = a
