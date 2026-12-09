@@ -284,6 +284,13 @@ What the program does on the ST:
   VBLs, so it is for the banks a game reads now and then (graphics for a new
   area, say). The tracer counts the frames each bank is used in
   (`bank_frames`); trace again with this version for that.
+  If the program still does not fit (the ROM is too big, or the mapper's
+  banks cannot be packed), it is built for a 1 MB ST instead
+  (`--big-limit`, default 900 KB; 0 = keep the 512 KB limit), without
+  packing if it fits that way, and the build says so: "Note: the game does
+  not fit a 512 KB ST ... Building it for a 1 MB ST instead", and again at
+  the end next to the memory total. If it does not fit 1 MB either, the
+  build warns that it will not load.
   (Traces made before `nmi_loops` and `rts_returns` were added still
   work, but games like Kid Icarus need new ones.) A bank the game maps in
   more than a quarter of the traced frames is never packed. With the

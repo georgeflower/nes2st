@@ -123,12 +123,15 @@ def translate(rom, trace, log, omit=()):
 
 def build_program(rom, trace=None, log=None, top=24, test=False, translated=None, autoplay=None,
                   split_delay=2, max_skip=1, hstep=1, region=None, mem_limit=None,
-                  bank_plan=None, bank_slots=None, chr_plan=None):
+                  bank_plan=None, bank_slots=None, chr_plan=None, big_limit=None):
     """Returns a Program. `translated` = (analysis, translator, source) to
     reuse a translation. `mem_limit` (KB): if the program (with its BSS)
     would need more on a real ST, the banks the traces saw least are kept
     packed and unpacked when mapped (`bank_plan` sets that by hand:
-    {"cold": [banks], "slots": n})."""
+    {"cold": [banks], "slots": n}). `big_limit` (KB): if the program cannot
+    be made to fit `mem_limit` (a 512 KB ST), it is built for a 1 MB ST
+    with this limit instead, and the log says so. prog.info["machine"]
+    says which ST the program needs."""
     from tools.progress import Log
     log = log or Log(quiet=True)
     an, tr, game_src = translated or translate(rom, trace, log)
@@ -182,9 +185,34 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
                      f"{len(cplan['cold'])} of the {chr_unit(cart.mapper) // 1024} KB CHR banks packed "
                      f"({cplan['slots']} unpacked at a time)")
             prog.info["chr_packed"] = cplan["cold"]
+    prog.info["machine"] = "512 KB"
     if mem_limit and not test and prog.info["memory"] > mem_limit * 1024:
+        if big_limit and big_limit > mem_limit:
+            small = prog.info["memory"]
+            log.info("Note: " + f"the game does not fit a 512 KB ST (it needs {small // 1024} KB "
+                     f"even with ROM banks packed; about {mem_limit} KB is free there). "
+                     f"Building it for a 1 MB ST instead (about {big_limit} KB free)")
+            # more room: first without packing, which costs time when banks are mapped
+            return _for_big(rom, trace, log, top, test, (an, tr, game_src), autoplay,
+                            split_delay, max_skip, hstep, region, big_limit, bank_slots)
         log.info("Warning: " + f"the program still needs {prog.info['memory'] // 1024} KB, "
                  f"more than --mem-limit {mem_limit} KB")
+    return prog
+
+
+def _for_big(rom, trace, log, top, test, translated, autoplay, split_delay, max_skip, hstep,
+             region, big_limit, bank_slots):
+    prog = build_program(rom, trace, log, top=top, test=test, translated=translated,
+                         autoplay=autoplay, split_delay=split_delay, max_skip=max_skip,
+                         hstep=hstep, region=region, mem_limit=big_limit, bank_slots=bank_slots)
+    if prog.info["memory"] > big_limit * 1024:
+        log.info("Warning: " + f"the program needs {prog.info['memory'] // 1024} KB, more than "
+                 f"the {big_limit} KB a 1 MB ST has free: it will not load")
+        prog.info["machine"] = "more than 1 MB"
+    else:
+        prog.info["machine"] = "1 MB"
+        log.info(f"Needs a 1 MB ST (1040 STF/STFM or a 520 upgraded to 1 MB): "
+                 f"{prog.info['memory'] // 1024} KB of about {big_limit} KB free")
     return prog
 
 

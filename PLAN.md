@@ -715,3 +715,9 @@ New games (Dec 2026):
   new bank (through the dispatcher), and 8 KB CHR ROM banks.
 - Fire Emblem (Unl, mapper 165, 640 KB): an MMC3 with MMC2-style CHR
   latches; 640 KB of ROM does not fit in 512 KB. Not planned.
+
+Too big for 512 KB: the build goes on for a 1 MB ST by itself (900 KB
+free, `--big-limit`), unpacked if that fits, and tells the user during the
+port and again with the memory total; prog.info["machine"] records which
+ST the program needs. Checked: SMB built that way runs at 60 frames a
+second in Hatari with 1 MB.

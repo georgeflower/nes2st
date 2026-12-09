@@ -153,6 +153,10 @@ def main(argv=None):
                     help="if the program needs more than this once loaded, ROM banks the traces "
                          "saw least are kept packed and unpacked when the game maps them "
                          "(default 400: a 512 KB ST; 0: never)")
+    ap.add_argument("--big-limit", type=int, default=900, metavar="KB",
+                    help="if the program cannot fit --mem-limit even with banks packed, build "
+                         "it for a 1 MB ST with this limit instead, and say so (default 900; "
+                         "0: never, keep trying the 512 KB limit)")
     ap.add_argument("--bank-slots", type=int, choices=(1, 2, 3, 4), metavar="N",
                     help="how many packed banks can be unpacked at once (16 KB each; "
                          "default: 2 if that fits, else 1)")
@@ -200,7 +204,8 @@ def main(argv=None):
         prog = build_program(rom, log=log, top=args.top, translated=translated, autoplay=autoplay,
                              split_delay=args.split_delay, max_skip=args.max_skip,
                              hstep=args.hscroll_step, region=args.region,
-                             mem_limit=args.mem_limit, bank_slots=args.bank_slots)
+                             mem_limit=args.mem_limit, bank_slots=args.bank_slots,
+                             big_limit=args.big_limit)
     except BuildError as e:
         sys.exit(f"build failed: {e}")
     i = prog.info
@@ -209,7 +214,11 @@ def main(argv=None):
     log.info(f"Program: {i['code'] // 1024} KB of 68000 code, {i['rom'] // 1024} KB of ROM{packed}, "
              f"{i['bss'] // 1024} KB of work memory; {total // 1024} KB in all once loaded "
              f"(the second screen is TOS's own)")
-    if total > 400 * 1024:
+    machine = i.get("machine", "512 KB")
+    if machine != "512 KB":
+        log.info(f"Note: this program needs a {machine} ST, not a 512 KB one "
+                 f"({total // 1024} KB once loaded; a 512 KB ST has about {args.mem_limit} KB free)")
+    elif total > 400 * 1024:
         log.info("Note: that is more than the ~400 KB a 512 KB ST has free")
     if i["untranslated_entries"]:
         log.info(f"Note: {', '.join(i['untranslated_entries'])} handler starts in the interpreter")

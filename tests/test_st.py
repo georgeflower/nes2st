@@ -349,6 +349,17 @@ class StTest(unittest.TestCase):
             seen.append(o)
         self.assertEqual(seen, prog.relocs)
 
+    def test_too_big_for_512k_goes_to_1mb(self):
+        rom = picture_rom()
+        tr = trace_of(rom, 10)
+        small = build_program(rom, tr, mem_limit=400, big_limit=900)
+        self.assertEqual(small.info["machine"], "512 KB")
+        need = small.info["memory"] // 1024
+        big = build_program(rom, tr, mem_limit=need - 10, big_limit=900)
+        self.assertEqual(big.info["machine"], "1 MB")
+        none = build_program(rom, tr, mem_limit=need - 10, big_limit=need - 5)
+        self.assertEqual(none.info["machine"], "more than 1 MB")
+
     def test_reloc_table_long_gaps(self):
         t = reloc_table([2, 2 + 600, 2 + 600 + 254])
         self.assertEqual(t, bytes([0, 0, 0, 2, 1, 1, 92, 254, 0]))
