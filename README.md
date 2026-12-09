@@ -242,7 +242,16 @@ test the interpreter. The bench needs `pip install unicorn`.
 
 ```
 python -m tools.st zelda.nes z1.json --check 150
+python -m tools.st zelda.nes z1.json --source     # also NAME.S + NAME.ROM
 ```
+
+`--source` also writes the whole program as one 68000 source file
+(`NAME.S`, vasm's Motorola syntax: the translated game, the ST runtime and
+the work memory as a bss section) and the ROM banks it includes with
+`incbin` (`NAME.ROM`, as the program keeps them, packed banks packed).
+The tool checks that the file assembles to the same program with its own
+assembler; to build it with vasm: `vasmm68k_mot -Ftos -nosym -o NAME.PRG
+NAME.S`. NAME.ROM is made from the game's ROM: keep it out of git.
 
 Writes `builds/ZN2A001.ST`, a 720 KB floppy image with the game in its
 `AUTO` folder (it starts when the ST boots from the disk), and the same

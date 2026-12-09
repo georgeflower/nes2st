@@ -7,6 +7,7 @@ long word that differs between the two is an address, and goes into the
 PRG's relocation table.
 """
 
+import os
 import struct
 
 from tools.analyzer.analyze import Analysis
@@ -14,7 +15,7 @@ from tools.m68k.asm import assemble, AsmError
 from tools.tracer.nes import NES
 from tools.translator.translate import Translator, TranslateError
 
-from .runtime_st import StSource, bss_symbols
+from .runtime_st import STACK_SIZE, StSource, bss_layout, bss_symbols
 
 DELTA = 0x123400       # second assembly address (keeps alignment), for finding relocations
 
@@ -28,6 +29,37 @@ class Program:
 
     def __init__(self, text, bss_len, relocs, syms, info):
         self.text, self.bss_len, self.relocs, self.syms, self.info = text, bss_len, relocs, syms, info
+        self.parts = None       # (source, ROM data, data labels, BSS layout) for source()
+
+    def source(self, rom_file, prg_name="GAME.PRG"):
+        """The whole program as one 68000 source file in vasm's Motorola
+        syntax (with the ROM data in `rom_file`, read by incbin): assembled
+        with vasm -Ftos it gives this program."""
+        src, rom, labels, bss = self.parts
+        out = [f"""; {self.info.get("title", "nes2st program")}
+; Made by nes2st (https://github.com/georgeflower/nes2st). Assemble with
+;   vasmm68k_mot -Ftos -nosym -o {prg_name} {os.path.basename(rom_file)[:-4]}.S
+; with {os.path.basename(rom_file)} ({len(rom)} bytes: the NES ROM banks as the
+; program keeps them) in the same folder.
+
+    section text
+""", src, """
+    cnop    0,4
+romdata:""", f'    incbin  "{os.path.basename(rom_file)}"']
+        for name, off in labels:
+            out.append(f"{name:<16}equ romdata{off:+d}")
+        out.append("\n    section bss\nbss_start:")
+        for name, size, align in bss:
+            if align > 1:
+                out.append(f"    cnop    0,{align}")
+            out.append(f"{name}:")
+            if size:
+                out.append(f"    ds.b    {size}")
+        out.append("    cnop    0,4\nbss_end:")
+        out.append(f"stack_top       equ stack+{STACK_SIZE}")
+        out.append(f"bss_len         equ {self.bss_len}")
+        out.append(f"bss_longs       equ {self.bss_len // 4}")
+        return "\n".join(out) + "\n"
 
     def prg_bytes(self):
         hdr = struct.pack(">HIIIIIIH", 0x601A, len(self.text), 0, self.bss_len, 0, 0, 0, 0)
@@ -368,4 +400,12 @@ def _assemble(cart, nes, tr, entries, game_src, kw, plan, log, chr_plan=None):
         "memory": text_len + bss_len + 256, "packed": plan["cold"] if plan else [],
         "wram": kw["wram"],
     }
-    return Program(text, bss_len, relocs, sym_a, info)
+    prog = Program(text, bss_len, relocs, sym_a, info)
+    off = {k: v - code_len for k, v in syms_a.items()
+           if k == "chr_rom" or k == "prg" or k.startswith("bank") and k[4:].isdigit()
+           or k.startswith("chrbank")}
+    prog.parts = (src, prg + chr_rom, sorted(off.items(), key=lambda kv: (kv[1], kv[0])),
+                  bss_layout(screens, nslots, U, chr_buf=not st.chr_banked, wram=kw["wram"],
+                             chr_slots=(chr_plan["slots"] if chr_plan else 0)
+                             * chr_unit(cart.mapper) // 0x1000))
+    return prog

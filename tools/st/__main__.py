@@ -163,6 +163,9 @@ def main(argv=None):
     ap.add_argument("--autoplay", help="build the program to play this input script or .fm2 by "
                                        "itself (for profiling and showing bugs); the keys "
                                        "work again when it ends")
+    ap.add_argument("--source", action="store_true",
+                    help="also write the whole program as 68000 source (NAME.S, vasm's Motorola "
+                         "syntax) and the ROM data it includes (NAME.ROM)")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("-q", "--quiet", action="store_true")
     args = ap.parse_args(argv)
@@ -232,6 +235,25 @@ def main(argv=None):
             f.write(f"{v:08x} T {k}\n")
     log.info(f"Wrote {dpath} (AUTO\\{name}, {len(data) // 1024} KB), {ppath} and "
              f"{spath} (symbols for Hatari's debugger: symbols {os.path.basename(spath)} TEXT)")
+    if args.source:
+        base = os.path.splitext(ppath)[0]
+        rpath, apath = base + ".ROM", base + ".S"
+        with open(rpath, "wb") as f:
+            f.write(prog.parts[1])
+        src = prog.source(rpath, name)
+        with open(apath, "w", encoding="utf-8", newline="\n") as f:
+            f.write(src)
+        log.info(f"Wrote {apath} ({len(src) // 1024} KB of 68000 source, vasm's Motorola syntax) "
+                 f"and {rpath} (the ROM banks it includes); checking it assembles to the same program")
+        from tools.m68k.asm import assemble, AsmError
+        try:
+            code, _ = assemble(src, base=0, incdir=os.path.dirname(apath) or ".")
+        except AsmError as e:
+            sys.exit(f"the written source does not assemble: {e}")
+        if code != prog.text:
+            sys.exit("the written source assembles to a different program")
+        log.info(f"Same program. To build it yourself: vasmm68k_mot -Ftos -nosym -o {name} "
+                 f"{os.path.basename(apath)}")
     if not args.quiet:
         print(f"took {log.elapsed():.1f} s")
 

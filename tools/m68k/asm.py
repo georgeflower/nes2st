@@ -8,7 +8,8 @@ with vasm for the real machine:
         lea     prg+$1C000,a1
         bne.w   b7_E4D4
     name    equ $F00000
-            dc.b / dc.w / dc.l, even
+            dc.b / dc.w / dc.l, ds, even, cnop 0,n, incbin "file",
+            section text / data / bss (in bss only labels and ds, no bytes out)
 
 Supported: move movea moveq movep lea clr neg not tst ext swap jmp jsr rts movem
 scc addq subq bcc/bra/bsr or and sub add cmp eor (incl. the i/a forms)
@@ -19,6 +20,7 @@ Branches are always .w unless .s is given. A bare label as an operand is
 absolute long.
 """
 
+import os
 import re
 
 
@@ -115,6 +117,7 @@ def parse_operand(s):
 class Assembler:
     def __init__(self, base=0):
         self.base = base
+        self.incdir = None
         self.symbols = {}
 
     # -- expressions ---------------------------------------------------------
@@ -449,6 +452,7 @@ class Assembler:
             pc = self.base
             out = bytearray()
             self.scope = ""
+            bss = False
             for n, raw in enumerate(lines, 1):
                 try:
                     label, mn, size, rest = self._parse_line(raw)
@@ -464,6 +468,27 @@ class Assembler:
                         self.symbols[name] = pc
                     if not mn:
                         continue
+                    if mn == "section":
+                        bss = rest.strip().lower().startswith("bss")
+                        continue
+                    if mn == "cnop":
+                        off, al = (self.value(v, pass_no) for v in split_operands(rest))
+                        pad = (off - pc) % al
+                        if not bss:
+                            out += bytes(pad)
+                        pc += pad
+                        continue
+                    if mn == "incbin":
+                        path = rest.strip().strip('"')
+                        if self.incdir and not os.path.isabs(path):
+                            path = os.path.join(self.incdir, path)
+                        with open(path, "rb") as f:
+                            data = f.read()
+                        out += data
+                        pc += len(data)
+                        continue
+                    if bss and mn != "ds":
+                        raise AsmError("only labels and ds in the bss section")
                     if mn == "even":
                         if pc & 1:
                             out.append(0)
@@ -478,7 +503,8 @@ class Assembler:
                     if mn == "ds":
                         sz = SIZES[size or "w"]
                         n_ = self.value(rest, pass_no) * sz
-                        out += bytes(n_)
+                        if not bss:
+                            out += bytes(n_)
                         pc += n_
                         continue
                     if pc & 1:
@@ -493,8 +519,9 @@ class Assembler:
         return bytes(out)
 
 
-def assemble(text, base=0, symbols=None):
+def assemble(text, base=0, symbols=None, incdir=None):
     a = Assembler(base)
+    a.incdir = incdir
     if symbols:
         a.symbols.update(symbols)
     code = a.assemble(text)

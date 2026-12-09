@@ -714,3 +714,17 @@ class Mmc3Test(unittest.TestCase):
                 ok, n, lines, _ = compare_run(rom, trn, 12, lambda f: 0, log, bank_plan=plan)
                 self.assertTrue(ok, "\n".join(lines))
                 self.assertEqual(n, 12)
+
+
+class SourceTest(unittest.TestCase):
+    def test_written_source_assembles_to_the_program(self):
+        from tools.m68k.asm import assemble
+        for rom in (mmc3_rom(), mmc2_rom()):
+            prog = build_program(rom, trace_of(rom, 8))
+            with tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "GAME.ROM")
+                with open(path, "wb") as f:
+                    f.write(prog.parts[1])
+                code, syms = assemble(prog.source(path), base=0, incdir=d)
+            self.assertEqual(code, prog.text)
+            self.assertEqual(syms["stack_top"], prog.syms["stack_top"])

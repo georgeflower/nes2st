@@ -684,3 +684,10 @@ before any graphics work.
 Button scripts: the ones used for the five games are in `inputs/`
 (through the menus into the first fight or level). A missing input script
 now gives a plain message naming them, not a Python traceback.
+
+`--source` (tools.st): the whole program as one source file (NAME.S) plus
+the ROM data it includes (NAME.ROM). The built-in assembler gained
+`section` (bss: labels and ds only), `cnop` and `incbin` so the written
+file is checked: it assembles to the same bytes as the program
+(SourceTest; Punch-Out!!, Little Nemo and Zelda checked by hand). Not
+checked with vasm itself here.
