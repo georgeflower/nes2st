@@ -184,6 +184,14 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
                                           for b in chr_plan["cold"]})
     prog = _assemble(cart, nes, tr, entries, game_src, kw, bank_plan, log, chr_plan)
     need = prog.info["memory"]
+    if mem_limit and not test and need > mem_limit * 1024:
+        # short of memory: first a smaller sprite cache (12 KB less)
+        from .runtime_st import SC_N_SMALL
+        kw["sc_n"] = SC_N_SMALL
+        prog = _assemble(cart, nes, tr, entries, game_src, kw, bank_plan, log, chr_plan)
+        log.info(f"Memory: {need // 1024} KB; {prog.info['memory'] // 1024} KB with the "
+                 f"smaller sprite cache ({SC_N_SMALL} entries)")
+        need = prog.info["memory"]
     plan = bank_plan
     if bank_plan is None and mem_limit and not test and need > mem_limit * 1024:
         # (packing CHR afterwards saves some more: leave the PRG banks that)
@@ -416,7 +424,7 @@ def _assemble(cart, nes, tr, entries, game_src, kw, plan, log, chr_plan=None):
         bss, bss_len = bss_symbols(base + text_len, screens, nslots, U,
                                    chr_buf=not st.chr_banked, wram=kw["wram"],
                                    chr_slots=(chr_plan["slots"] if chr_plan else 0)
-                                   * chr_unit(cart.mapper) // 0x1000)
+                                   * chr_unit(cart.mapper) // 0x1000, sc_n=st.sc_n)
         syms.update(bss)
         syms["bss_len"] = bss_len
         return syms, text_len, bss_len
@@ -464,5 +472,5 @@ def _assemble(cart, nes, tr, entries, game_src, kw, plan, log, chr_plan=None):
     prog.parts = (src, prg + chr_rom, sorted(off.items(), key=lambda kv: (kv[1], kv[0])),
                   bss_layout(screens, nslots, U, chr_buf=not st.chr_banked, wram=kw["wram"],
                              chr_slots=(chr_plan["slots"] if chr_plan else 0)
-                             * chr_unit(cart.mapper) // 0x1000))
+                             * chr_unit(cart.mapper) // 0x1000, sc_n=st.sc_n))
     return prog

@@ -28,7 +28,8 @@ from tools.tracer.screen import NES_PALETTE
 
 SCREEN_BYTES = 32000
 STACK_SIZE = 4096
-SC_N = 32            # sprite cache: entries of 16 lines, colours and mask
+SC_N = 128           # sprite cache: entries of 16 lines, colours and mask
+SC_N_SMALL = 32      # (when memory is short)
 SPRITE_LIST = 4 + 64 * 28             # count + an entry per sprite
 
 KEYS = {  # NES button bit: ST scan codes
@@ -45,7 +46,8 @@ JOY = {0x10: 0, 0x20: 1, 0x40: 2, 0x80: 3, 0x01: 7}   # NES bit: IKBD joystick b
 KEY_ESC = 0x01
 
 
-def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, chr_slots=0):
+def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, chr_slots=0,
+               sc_n=SC_N):
     """(name, size, alignment) of everything that needs no space on disk."""
     longs = ["tick", "last_tick", "pend_base", "old_vbl", "old_acia", "old_ssp", "old_sp",
              "old_phys", "old_log", "scr_back", "scr_front", "rg_dest", "frames", "main_sp",
@@ -73,7 +75,7 @@ def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, ch
            ("plist0", 4, 4), ("plist1", 4, 4), ("clist", 4, 4), ("sp_pvar", 4, 4),
            ("sp_plist", 4, 4), ("sp_ent", 4, 4), ("cursig", 52, 4), ("sig0", 52, 4),
            ("sig1", 52, 4), ("sp_marked", 4, 4), ("sp_hash", 256, 4), ("chr_gen", 2, 2), ("sp_global", 1, 1), ("sc_ok", 1, 1), ("old_sync", 1, 1),
-           ("sc_key", 4 * SC_N, 4), ("sc_sig", 52, 4), ("sc_data", 128 * SC_N, 4),
+           ("sc_key", 4 * sc_n, 4), ("sc_sig", 52, 4), ("sc_data", 128 * sc_n, 4),
            ("sp_chg", 1, 1), ("skipped", 1, 1), ("wait_n", 1, 1), ("frame_t0", 4, 4),
            ("apu_reg", 24, 2), ("apu_len", 4, 2), ("env_start", 4, 2), ("env_div", 4, 2),
            ("env_decay", 4, 2), ("apu_per", 4, 2), ("sw_div", 2, 2), ("sw_rel", 2, 2),
@@ -96,12 +98,12 @@ def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, ch
 
 
 def bss_symbols(start, screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True,
-                chr_slots=0):
+                chr_slots=0, sc_n=SC_N):
     """Symbol -> address for a BSS starting at `start`; also bss_len. On a
     real ST (not the test build) one screen is TOS's own (screens=1);
     `slots`: 16 KB places to unpack packed ROM banks into."""
     syms, a = {}, start
-    for name, size, align in bss_layout(screens, slots, slot_size, chr_buf, wram, chr_slots):
+    for name, size, align in bss_layout(screens, slots, slot_size, chr_buf, wram, chr_slots, sc_n):
         a = (a + align - 1) & ~(align - 1)
         syms[name] = a
         a += size
@@ -174,8 +176,9 @@ pmask:                  ; attribute palette -> plane 2 and 3 masks
 class StSource:
     def __init__(self, mapper, mapper_obj, chr_ram, prg_banks, fixed, entries, top=24,
                  test=False, autoplay=None, split_delay=2, max_skip=1, hstep=1, region="pal",
-                 bank_plan=None, layout=None, wram=True):
+                 bank_plan=None, layout=None, wram=True, sc_n=SC_N):
         self.mapper = mapper          # iNES mapper number
+        self.sc_n = sc_n              # sprite cache entries (a power of 2)
         # PRG bank unit, where the fixed banks start (CPU address, PRG offset)
         lay = layout or {"U": 0x4000, "fixed_start": 0xC000, "fixed_off": fixed * 0x4000}
         self.U = lay["U"]
@@ -2057,7 +2060,7 @@ hquant:
 ; ---------------------------------------------------------------------------
 TOP     equ {top}
 MAX_SKIP equ {self.max_skip}
-SC_N    equ {SC_N}
+SC_N    equ {self.sc_n}
 PAR_LONGS equ 5
 SPE     equ 28
 

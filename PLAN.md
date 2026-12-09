@@ -711,8 +711,13 @@ New games (Dec 2026):
   README); RAM matches the 6502 for 1026 NMIs (then the main loop runs a
   frame later than on the NES), the pictures match through the title and
   into the first level (inputs/dragonpower.txt). Hatari 512 KB: 60 frames
-  a second on the title, about 22 in the level (sprites and the far calls
-  through the dispatcher are the cost: next to speed up). Also found:
+  a second on the title, 26 in the level (was 22: second-window reads
+  direct, fewer dispatches, a bigger sprite cache: misses went from 18 to
+  3 a frame). What is left: drawing the sprites (draw_sprites,
+  sprite_plan, restore_spots: about a third) and the game's own code.
+  A crash 2500 frames in with other buttons came from a routine that
+  pulls its caller's return address in code no trace ran; such routines
+  are now found from their code. Also found:
   the tracer did not count loops with a JMP out of them (that a branch
   goes round) as loops the NMI comes in on; the translator's read-only
   loop check now allows such a JMP too.

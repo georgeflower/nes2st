@@ -403,7 +403,7 @@ class TranslatorTest(unittest.TestCase):
         rom, _ = build_rom()
         tr = trace_of(rom)
         near = []
-        for n in (1, 2, 3):
+        for n in (1, 2, 3, 4):
             with self.subTest(omit_every=n):
                 built = build(rom, tr, omit_every=n)
                 # branches to untranslated code go through a jmp: the stubs

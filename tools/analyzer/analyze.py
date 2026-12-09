@@ -207,6 +207,55 @@ class Analysis:
             return (f"b{self.fixed[win]}", addr)
         return None
 
+    def _pulls_return(self, entry):
+        """Does the routine at entry (from what its code says, no trace
+        needed) pull its caller's return address off the stack: PLAs with
+        nothing of its own pushed? Then its callers keep the return address
+        on both stacks, and the PLA that takes the whole address off takes
+        the 68000 one off too (self.pull_pops: PLA location -> frames)."""
+        if entry in self.droppers:
+            return False            # (the traces say how: that wins)
+        cache = self.__dict__.setdefault("_pull_cache", {})
+        if entry in cache:
+            return cache[entry]
+        pops = {}
+        work, seen = [(entry, 0)], set()
+        while work and len(seen) < 300:
+            loc, depth = work.pop()
+            if loc is None or (loc, depth) in seen:
+                continue
+            seen.add((loc, depth))
+            ins = self.decode(loc, keep=False)
+            if ins is None:
+                continue
+            mn = ins.mn
+            if mn in ("PLA", "PLP"):
+                depth -= 1
+                if depth < 0 and depth % 2 == 0:
+                    pops[loc] = -depth // 2     # a whole return address gone
+            elif mn in ("PHA", "PHP"):
+                depth += 1
+            elif mn in ("RTS", "RTI", "BRK", "TXS", "TSX") or (mn == "JMP" and ins.mode != ABS):
+                continue
+            if depth > 8 or depth < -4:
+                continue
+            nxt = self.resolve(loc, (loc[1] + ins.length) & 0xFFFF) if loc[0].startswith("b") \
+                else (loc[0], (loc[1] + ins.length) & 0xFFFF)
+            if mn == "JMP":
+                continue            # (not into other routines: shared helpers stay as traced)
+            if mn in BRANCHES:
+                work.append((self.resolve(loc, ins.target()) if loc[0].startswith("b")
+                             else (loc[0], ins.target()), depth))
+            work.append((nxt, depth))
+        found = bool(pops)
+        cache[entry] = found
+        if found:
+            pp = self.__dict__.setdefault("pull_pops", {})
+            for l, n in pops.items():
+                pp[l] = max(pp.get(l, 0), n)
+            self.__dict__.setdefault("pullers", set()).add(entry)
+        return found
+
     def _bytes_at(self, loc, n):
         return bytes(self.rom_byte(loc, i) for i in range(n))
 
@@ -216,7 +265,8 @@ class Analysis:
         return self.cart.prg[off]
 
     # -- decoding ----------------------------------------------------------
-    def decode(self, loc):
+    def decode(self, loc, keep=True):
+        """The instruction at loc (keep: and count it as code from now on)."""
         if loc in self.instrs:
             return self.instrs[loc]
         if loc[0].startswith("b"):
@@ -235,7 +285,8 @@ class Analysis:
             if TABLE[raw[0]] is None:
                 return None
         ins = Instr(loc, raw)
-        self.instrs[loc] = ins
+        if keep:
+            self.instrs[loc] = ins
         return ins
 
     def _site_targets(self, key, site):
@@ -584,7 +635,8 @@ class Analysis:
         elif mn == "JSR":
             ts = self._targets(ins, record)
             out += ts
-            if loc not in self.dropped and any(t in self.droppers for t in ts):
+            if loc not in self.dropped and any(t in self.droppers or self._pulls_return(t)
+                                               for t in ts):
                 self.dropped.add(loc)
                 self.dropped_static.append(loc)
             if loc not in self.dropped:

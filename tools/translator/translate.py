@@ -79,6 +79,7 @@ class Translator:
         self._dispatch_set()
         self.rts_trick = {parse_loc(s) for s in an.trace.get("rts_jumps", {})}
         self.own_switch = set()     # JSRs whose continuation goes through dispatch
+        self._same_cache = {}
         # $2000 writes the traces saw the NMI come in at once after
         self.nmi_now = {parse_loc(s) for s in an.trace.get("nmi_now", {})}
         self.rti_trick = {parse_loc(s) for s in an.trace.get("rti_jumps", {})}
@@ -407,6 +408,10 @@ class Translator:
             return [f"lea {h16(base - 0x8000)}(a3),a0"], "0(a0,%.w)"
         if self.fixed_start <= base and top <= 0xFFFF:
             return [f"lea prg+${self.prg_off(base):X},a0"], "0(a0,%.w)"
+        if self.a3_end <= base and top < min(self.fixed_start, self.a3_end + self.U):
+            off = base - self.a3_end
+            return (["movea.l bank2_ptr,a0"] + ([f"lea {h16(off)}(a0),a0"] if off else [])), \
+                "0(a0,%.w)"
         return None
 
     def _setup(self, lines):
@@ -422,7 +427,7 @@ class Translator:
             t = line.strip()
             if t.startswith(";"):
                 continue
-            if t.startswith("lea ") and t.endswith(",a0") and ",d" not in t:
+            if t.startswith("lea ") and t.endswith(",a0") and ",d" not in t and "(a0)" not in t:
                 self.a0_lea = t
             elif t.endswith(",a0") or "jsr" in t or "jmp" in t or "bsr" in t:
                 self.a0_lea = None
@@ -470,6 +475,11 @@ class Translator:
             d = self._abs_direct(v, False)
             if d:
                 return d
+            if self.a3_end <= v < self.fixed_start:
+                # the second switched window ($A000 MMC3, $C000 32 KB): through its pointer
+                self.o("movea.l bank2_ptr,a0")
+                self.a0_lea = None
+                return f"{h16((v - self.a3_end) & (self.U - 1))}(a0)"
             if v >= 0x8000:
                 self.o(f"move.w #{h16(v)},d7")
                 self.o("jsr mem_read")
@@ -506,10 +516,16 @@ class Translator:
                     self.o(f"bcc.s .p{n}f")
                 if self.a3_end < self.fixed_start:
                     self.o(f"cmpi.w #{h16(self.a3_end)},d7")
-                    self.o(f"bcc.s .p{n}s")
+                    self.o(f"bcc.s .p{n}w")
                 self.o(f"andi.w #{h16(self.U - 1)},d7")
                 self.o(f"move.b 0(a3,d7.w),d7")
                 self.o(f"bra.s .p{n}d")
+                if self.a3_end < self.fixed_start:      # the second switched window
+                    self.lines.append(f".p{n}w:")
+                    self.o(f"andi.w #{h16(self.U - 1)},d7")
+                    self.o("movea.l bank2_ptr,a0")
+                    self.o(f"move.b 0(a0,d7.w),d7")
+                    self.o(f"bra.s .p{n}d")
                 if self.fixed_start < 0x10000:
                     self.lines.append(f".p{n}f:")
                     self.o(f"subi.w #{h16(self.fixed_start)},d7")
@@ -1004,7 +1020,8 @@ class Translator:
             self.o(f"{how} dispatch")
         if cont is not None:
             self.o(f"jmp {self.lbl(cont)}")
-        elif how == "jsr" and self._switches_own_window(ins, ts):
+        elif how == "jsr" and self._switches_own_window(ins, ts) and \
+                not self._same_in_every_bank((ins.loc[0], (ins.loc[1] + 3) & 0xFFFF)):
             # the call can map another bank where this code is: go on in
             # whatever bank is there now
             self.o(f"move.w #{h16((ins.loc[1] + 3) & 0xFFFF)},d7")
@@ -1030,6 +1047,42 @@ class Translator:
         return (an.cart.mapper in self.OWN_SWITCH and ins.loc[0].startswith("b")
                 and an.is_switched(ins.loc[1]) and ins.mn.startswith("ST")
                 and ins.mode in (ABS, ABSX, ABSY) and ins.operand >= 0x8000)
+
+    def _same_in_every_bank(self, loc):
+        """Is the code from loc on to its RTS, RTI or JMP () the same in
+        every bank the window can hold? Then going on in the old bank's
+        translation does the same as the new bank's."""
+        an = self.an
+        key = loc[1]
+        if key in self._same_cache:
+            return self._same_cache[key]
+        ok, n, l = False, 0, loc
+        for _ in range(16):
+            ins = an.decode(l, keep=False)
+            if ins is None:
+                break
+            n += ins.length
+            if ins.mn in ("RTS", "RTI") or (ins.mn == "JMP" and ins.mode == IND):
+                ok = True
+                break
+            if ins.mn in BRANCHES or ins.mn in ("JMP", "JSR", "BRK") or \
+                    (ins.mn.startswith("ST") and ins.mode in (ABS, ABSX, ABSY)
+                     and ins.operand >= 0x8000):
+                break
+            l = (l[0], l[1] + ins.length)
+        if ok:
+            here = an._bytes_at(loc, n)
+            win = an.win_of(key)
+            for b in range(an.banks):
+                if b in an.fixed.values():
+                    continue
+                if an.pair32 and (b & 1) != (1 if win >= 0xC000 else 0):
+                    continue
+                if an._bytes_at((f"b{b}", key), n) != here:
+                    ok = False
+                    break
+        self._same_cache[key] = ok
+        return ok
 
     def _own_conts(self):
         """Where code goes on after those: dispatched, so in the table, in
@@ -1086,7 +1139,7 @@ class Translator:
         # a routine that sometimes returns: every call to it is such a call,
         # also the ones no trace ran (so the frame its dropper takes off is
         # always there)
-        sometimes = set()
+        sometimes = set(getattr(an, "pullers", ()))    # (found from their code)
         for j in self.mixed_drop:
             sometimes |= set(self._targets(an.instrs[j]))
         for j in an.dropped:
@@ -1108,6 +1161,9 @@ class Translator:
                 self.warn(loc, "drops the return addresses of calls and of jumps; "
                                f"taking {n} 68000 return address(es) off")
             if n:
+                self.drop_pop[loc] = n
+        for loc, n in getattr(an, "pull_pops", {}).items():
+            if loc.__class__ is tuple and loc not in self.drop_pop and loc in an.instrs:
                 self.drop_pop[loc] = n
 
     def inline_return(self, jsr):
@@ -1331,7 +1387,8 @@ class Translator:
                 if l in self.drop_pop:      # a call's return address dropped
                     self.o(f"lea {4 * self.drop_pop[l]}(sp),sp")
                     ccr = {}
-            if falls and self._own_write(ins):
+            if falls and self._own_write(ins) and \
+                    not self._same_in_every_bank((l[0], (l[1] + ins.length) & 0xFFFF)):
                 # a mapper write from a switched window: the next instruction
                 # comes from whatever bank is mapped there now
                 self.o(f"move.w #{h16((l[1] + ins.length) & 0xFFFF)},d7")

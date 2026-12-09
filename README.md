@@ -358,7 +358,15 @@ What the program does on the ST:
   when the game picks another.
 - A routine that sometimes drops its caller's return address and sometimes
   returns: every call to it, also from code no trace ran, keeps the
-  return address on both stacks.
+  return address on both stacks. Routines whose own code pulls their
+  caller's return address (PLA with nothing pushed, then RTS to the
+  caller's caller) are found without a trace too, and handled the same way.
+- Reads from the second switched window ($A000 MMC3, $C000 32 KB) go
+  straight through its bank pointer, not through mem_read. Code after a
+  bank switch that is the same in every bank (the switch routine's own RTS)
+  goes on without the dispatcher.
+- Sprite cache: 128 entries (16 KB); 32 when memory is short, before any
+  ROM banks are packed.
 - Mapper 165: MMC3 PRG banks with the MMC2 CHR code, one latch for both
   halves (tiles $FD/$FE of the $1000 table only, the tile itself already
   from the new bank); 4 KB CHR registers made from the 1 KB values, 0 =

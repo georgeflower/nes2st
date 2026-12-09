@@ -355,9 +355,10 @@ class StTest(unittest.TestCase):
         small = build_program(rom, tr, mem_limit=400, big_limit=900)
         self.assertEqual(small.info["machine"], "512 KB")
         need = small.info["memory"] // 1024
-        big = build_program(rom, tr, mem_limit=need - 10, big_limit=900)
+        # (the smaller sprite cache saves 12 KB first)
+        big = build_program(rom, tr, mem_limit=need - 30, big_limit=900)
         self.assertEqual(big.info["machine"], "1 MB")
-        none = build_program(rom, tr, mem_limit=need - 10, big_limit=need - 5)
+        none = build_program(rom, tr, mem_limit=need - 30, big_limit=need - 25)
         self.assertEqual(none.info["machine"], "more than 1 MB")
 
     def test_reloc_table_long_gaps(self):
