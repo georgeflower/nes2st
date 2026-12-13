@@ -740,3 +740,11 @@ free, `--big-limit`), unpacked if that fits, and tells the user during the
 port and again with the memory total; prog.info["machine"] records which
 ST the program needs. Checked: SMB built that way runs at 60 frames a
 second in Hatari with 1 MB.
+
+Terminal menus (tools/ui.py, Dec 2026): `python3 -m tools.ui` picks the
+ROM, region, recordings and build settings by numbered menus, shows the
+commands and runs them or saves them as a shell script. Plain stdin/stdout
+(no curses), Tab completion where readline exists, settings per ROM in
+.nes2st-ui.json. Old traces are matched to the ROM by the checksum at the
+top of the file, without reading the rest. tools.st.build.SUPPORTED_MAPPERS
+is the one list of mappers the ST runtime does.

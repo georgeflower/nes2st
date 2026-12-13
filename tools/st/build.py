@@ -20,6 +20,10 @@ from .runtime_st import STACK_SIZE, StSource, bss_layout, bss_symbols
 DELTA = 0x123400       # second assembly address (keeps alignment), for finding relocations
 
 
+# mappers the ST runtime does (iNES numbers)
+SUPPORTED_MAPPERS = (0, 1, 2, 3, 4, 7, 9, 66, 71, 165)
+
+
 class BuildError(Exception):
     pass
 
@@ -163,7 +167,7 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
     region = region or (trace or {}).get("region") or "pal"
     nes = NES(rom)
     cart = nes.cart
-    if cart.mapper not in (0, 1, 2, 3, 4, 7, 9, 66, 71, 165):
+    if cart.mapper not in SUPPORTED_MAPPERS:
         raise BuildError(f"mapper {cart.mapper} is not supported by the ST runtime")
     if cart.four_screen:
         raise BuildError("four-screen nametables are not supported")

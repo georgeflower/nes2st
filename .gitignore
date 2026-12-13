@@ -25,3 +25,5 @@ p1.json
 builds/
 builds/
 *.ROM
+traces/
+.nes2st-ui.json

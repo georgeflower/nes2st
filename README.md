@@ -14,6 +14,38 @@ leave the drawing and music to be done by hand.
 
 See [PLAN.md](PLAN.md) for the full design and what is left.
 
+## Quick start: the menus
+
+From the nes2st folder, in a terminal (Linux, WSL, macOS):
+
+    python3 -m tools.ui                 # or: python3 -m tools.ui path/to/game.nes
+
+It asks, one screen at a time, with the current value in [brackets] (Enter
+keeps it, q quits, Tab completes file names):
+
+1. **The ROM**: the .nes files in the folder and in `roms/`, or a path.
+   It shows the mapper and sizes and says whether the ST translation does
+   that mapper.
+2. **The region**: guessed from the file name ((E), (Europe): pal; else
+   ntsc).
+3. **Recordings (traces)**: the ones already made for this ROM (found by
+   the ROM's checksum in `traces/`, the folder, the ROM's folder and the
+   output folder) to use or leave out, and new ones to make: random
+   buttons (a seed) or an input script from `inputs/`, how many frames,
+   pictures every N frames.
+4. **Build settings**: output folder, disk image name (the next free
+   `PREFIX###.ST`, or one given), program name, first NES line shown,
+   frame skipping, sideways scroll step, split delay, the 512 KB and 1 MB
+   memory limits, a test run first, playing an input script by itself,
+   68000 source too.
+5. **The commands**: shown in full, then run them, or save them as a shell
+   script (`sh build_game.sh` does the same again later).
+
+The commands are the plain `tools.tracer` and `tools.st` ones described
+below; the menus only fill them in. Choices are kept per ROM in
+`.nes2st-ui.json` in the folder it runs in, so the next time Enter goes
+straight through.
+
 ## Status
 
 Steps 1 and 2 are done, step 3 is working on test programs:
