@@ -380,7 +380,7 @@ def pick_traces(rom, info, region, st_rom):
 # the build
 
 BUILD_DEFAULTS = {
-    "out_dir": "builds", "prefix": "ZN2A", "disk": "", "prg_name": "", "top": 24,
+    "out_dir": "builds", "prefix": "", "disk": "", "prg_name": "", "top": 24,
     "max_skip": 1, "hscroll_step": 1, "split_delay": 2, "mem_limit": 400, "big_limit": 900,
     "check": 0, "check_input": "", "source": False, "autoplay": "",
 }
@@ -390,18 +390,22 @@ def build_settings(rom, region, b):
     from tools.st.__main__ import next_disk_name, prg_name
     for k, v in BUILD_DEFAULTS.items():
         b.setdefault(k, v)
+    if b["prefix"] == "ZN2A":
+        b["prefix"] = ""            # (the old default: now the game's name)
     b["region"] = region
     while True:
-        disk = b["disk"] or next_disk_name(b["out_dir"], b["prefix"])
         prg = prg_name(rom, b["prg_name"] or None)
+        prefix = b["prefix"] or prg[:-4]
+        disk = b["disk"] or next_disk_name(b["out_dir"], prefix)
         check = "no"
         if b["check"]:
             check = f"{b['check']} frames" + (f" with {b['check_input']}" if b["check_input"] else "")
         rows = [
             ("out_dir", f"Output folder:     {b['out_dir']}"),
             ("disk", f"Disk image:        {disk}"
-                     + ("" if b["disk"] else f"  (next free {b['prefix']}###.ST)")),
-            ("prefix", f"Disk name before the number: {b['prefix']}"),
+                     + ("" if b["disk"] else f"  (next free {prefix}###.ST)")),
+            ("prefix", f"Disk name before the number: {prefix}"
+                       + ("" if b["prefix"] else "  (the program's name)")),
             ("prg_name", f"Program name:      {prg}"),
             ("region", f"Region:            {b['region']}  (pal: 50 Hz screen, ntsc: 60 Hz)"),
             ("top", f"First NES line:    {b['top']}  (the ST shows 200 of the 240)"),
@@ -431,7 +435,7 @@ def build_settings(rom, region, b):
                 s += ".ST"
             b["disk"] = s
         elif k == "prefix":
-            b["prefix"] = ask("Name before the number", b["prefix"])
+            b["prefix"] = ask("Name before the number (Enter: the program's name)", "")
         elif k == "prg_name":
             s = ask("Program name, up to 8 letters (Enter: from the ROM name)", "")
             b["prg_name"] = re.sub(r"[^A-Za-z0-9_]", "", s)[:8].upper()
@@ -470,8 +474,9 @@ def build_settings(rom, region, b):
 
 def build_argv(rom, traces, b):
     argv = [sys.executable, "-m", "tools.st", rom] + traces + [
-        "--out-dir", b["out_dir"], "--region", b["region"], "--top", str(b["top"]),
-        "--prefix", b["prefix"]]
+        "--out-dir", b["out_dir"], "--region", b["region"], "--top", str(b["top"])]
+    if b["prefix"]:
+        argv += ["--prefix", b["prefix"]]
     if b["disk"]:
         argv += ["--disk", b["disk"]]
     if b["prg_name"]:

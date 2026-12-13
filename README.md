@@ -34,7 +34,8 @@ keeps it, q quits, Tab completes file names):
    buttons (a seed) or an input script from `inputs/`, how many frames,
    pictures every N frames.
 4. **Build settings**: output folder, disk image name (the next free
-   `PREFIX###.ST`, or one given), program name, first NES line shown,
+   `GAME###.ST` from the program's name, starting at `GAME000.ST`, or
+   one given), program name, first NES line shown,
    frame skipping, sideways scroll step, split delay, the 512 KB and 1 MB
    memory limits, a test run first, playing an input script by itself,
    68000 source too.
@@ -288,11 +289,11 @@ The tool checks that the file assembles to the same program with its own
 assembler; to build it with vasm: `vasmm68k_mot -Ftos -nosym -o NAME.PRG
 NAME.S`. NAME.ROM is made from the game's ROM: keep it out of git.
 
-Writes `builds/ZN2A001.ST`, a 720 KB floppy image with the game in its
+Writes `builds/SMB000.ST` (the program's name and a number), a 720 KB floppy image with the game in its
 `AUTO` folder (it starts when the ST boots from the disk), and the same
 program as `builds/ZELDA.PRG`. Each build takes the next number:
-ZN2A002.ST, ZN2A003.ST and so on (`--disk NAME.ST` to choose one,
-`--prefix` to change the letters).
+SMB001.ST, SMB002.ST and so on (`--disk NAME.ST` to choose one,
+`--prefix` to put other letters before the number).
 
 `--check N` first runs a test build of the program on the PC for N frames
 (Unicorn, no TOS) and saves a picture of the ST screen in `shots/`, so you

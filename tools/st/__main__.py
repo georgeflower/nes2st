@@ -40,8 +40,10 @@ from .runtime_st import KEYS
 
 
 def next_disk_name(out_dir, prefix):
+    """PREFIX000.ST, then PREFIX001.ST and on: one more than the highest
+    already in out_dir."""
     pat = re.compile(re.escape(prefix) + r"(\d{3})\.ST$", re.I)
-    n = 0
+    n = -1
     if os.path.isdir(out_dir):
         for f in os.listdir(out_dir):
             m = pat.match(f)
@@ -125,7 +127,8 @@ def main(argv=None):
     ap.add_argument("traces", nargs="+")
     ap.add_argument("--out-dir", default="builds", help="where the disk and program go")
     ap.add_argument("--disk", help="disk image name (default: next free PREFIX###.ST)")
-    ap.add_argument("--prefix", default="ZN2A", help="disk image name before the number")
+    ap.add_argument("--prefix", help="disk image name before the number (default: the "
+                    "program's name, so SUPERMAR000.ST, SUPERMAR001.ST, ...)")
     ap.add_argument("--prg-name", help="program name on the disk (default: from the ROM name)")
     ap.add_argument("--top", type=int, default=24,
                     help="first NES line shown; the ST shows 200 of the 240 (default 24)")
@@ -225,7 +228,7 @@ def main(argv=None):
     name = prg_name(args.rom, args.prg_name)
     data = prog.prg_bytes()
     os.makedirs(args.out_dir, exist_ok=True)
-    disk = args.disk or next_disk_name(args.out_dir, args.prefix)
+    disk = args.disk or next_disk_name(args.out_dir, args.prefix or name[:-4])
     dat_name, dat = None, None
     try:
         img = make_disk({f"AUTO/{name}": data})
