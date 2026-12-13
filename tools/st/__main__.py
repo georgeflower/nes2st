@@ -125,7 +125,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m tools.st")
     ap.add_argument("rom")
     ap.add_argument("traces", nargs="+")
-    ap.add_argument("--out-dir", default="builds", help="where the disk and program go")
+    ap.add_argument("--out-dir", help="the game's folder: the disk image and program go in its "
+                    "disk/ folder, the 68000 source in src/ (default: builds/NAME, NAME the "
+                    "program's name in lower case, e.g. builds/smb)")
     ap.add_argument("--disk", help="disk image name (default: next free PREFIX###.ST)")
     ap.add_argument("--prefix", help="disk image name before the number (default: the "
                     "program's name, so SUPERMAR000.ST, SUPERMAR001.ST, ...)")
@@ -227,8 +229,11 @@ def main(argv=None):
         log.info(f"Note: {', '.join(i['untranslated_entries'])} handler starts in the interpreter")
     name = prg_name(args.rom, args.prg_name)
     data = prog.prg_bytes()
-    os.makedirs(args.out_dir, exist_ok=True)
-    disk = args.disk or next_disk_name(args.out_dir, args.prefix or name[:-4])
+    game_dir = args.out_dir or os.path.join("builds", name[:-4].lower())
+    disk_dir = os.path.join(game_dir, "disk")
+    src_dir = os.path.join(game_dir, "src")
+    os.makedirs(disk_dir, exist_ok=True)
+    disk = args.disk or next_disk_name(disk_dir, args.prefix or name[:-4])
     dat_name, dat = None, None
     try:
         img = make_disk({f"AUTO/{name}": data})
@@ -244,14 +249,14 @@ def main(argv=None):
             img = make_disk({f"AUTO/{name}": data, f"AUTO/{dat_name}": dat})
         except DiskError as e:
             sys.exit(f"disk image failed: {e}")
-    dpath = os.path.join(args.out_dir, disk)
+    dpath = os.path.join(disk_dir, disk)
     with open(dpath, "wb") as f:
         f.write(img)
-    ppath = os.path.join(args.out_dir, name)
+    ppath = os.path.join(disk_dir, name)
     with open(ppath, "wb") as f:
         f.write(data)
     if dat is not None:
-        with open(os.path.join(args.out_dir, dat_name), "wb") as f:
+        with open(os.path.join(disk_dir, dat_name), "wb") as f:
             f.write(dat)
     spath = os.path.splitext(ppath)[0] + ".sym"
     with open(spath, "w") as f:
@@ -262,7 +267,8 @@ def main(argv=None):
     log.info(f"Wrote {dpath} (AUTO\\{name}, {len(data) // 1024} KB), {ppath} and "
              f"{spath} (symbols for Hatari's debugger: symbols {os.path.basename(spath)} TEXT)")
     if args.source:
-        base = os.path.splitext(ppath)[0]
+        os.makedirs(src_dir, exist_ok=True)
+        base = os.path.join(src_dir, name[:-4])
         rpath, apath = base + ".ROM", base + ".S"
         with open(rpath, "wb") as f:
             f.write(prog.parts[1])

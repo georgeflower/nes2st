@@ -317,7 +317,7 @@ def new_recording(rom, region, stem, n, last):
 def pick_traces(rom, info, region, st_rom):
     """Old traces to use and new recordings to make: (paths, [argv])."""
     stem = re.sub(r"[^A-Za-z0-9]+", "_", os.path.splitext(os.path.basename(rom))[0]).strip("_")
-    dirs = [TRACE_DIR, ".", os.path.dirname(rom) or ".", st_rom.get("out_dir", "builds")]
+    dirs = [TRACE_DIR, ".", os.path.dirname(rom) or "."]
     found = find_traces(info["sha1"], dirs)
     chosen = [p for p, _ in found if p in st_rom.get("traces", [p for p, _ in found])]
     runs, new_paths = [], []
@@ -380,7 +380,7 @@ def pick_traces(rom, info, region, st_rom):
 # the build
 
 BUILD_DEFAULTS = {
-    "out_dir": "builds", "prefix": "", "disk": "", "prg_name": "", "top": 24,
+    "out_dir": "", "prefix": "", "disk": "", "prg_name": "", "top": 24,
     "max_skip": 1, "hscroll_step": 1, "split_delay": 2, "mem_limit": 400, "big_limit": 900,
     "check": 0, "check_input": "", "source": True, "autoplay": "",
 }
@@ -395,16 +395,22 @@ def build_settings(rom, region, b):
     if b.get("ver", 1) < 2:
         b["source"] = True          # (source was off by default before)
         b["ver"] = 2
+    if b.get("ver", 1) < 3:
+        if b["out_dir"] == "builds":
+            b["out_dir"] = ""       # (the old default: now builds/GAME)
+        b["ver"] = 3
     b["region"] = region
     while True:
         prg = prg_name(rom, b["prg_name"] or None)
         prefix = b["prefix"] or prg[:-4]
-        disk = b["disk"] or next_disk_name(b["out_dir"], prefix)
+        game_dir = game_folder(rom, b)
+        disk = b["disk"] or next_disk_name(os.path.join(game_dir, "disk"), prefix)
         check = "no"
         if b["check"]:
             check = f"{b['check']} frames" + (f" with {b['check_input']}" if b["check_input"] else "")
         rows = [
-            ("out_dir", f"Output folder:     {b['out_dir']}"),
+            ("out_dir", f"Output folder:     {game_dir}/disk and {game_dir}/src"
+                        + ("" if b["out_dir"] else "  (builds/ + the program's name)")),
             ("disk", f"Disk image:        {disk}"
                      + ("" if b["disk"] else f"  (next free {prefix}###.ST)")),
             ("prefix", f"Disk name before the number: {prefix}"
@@ -431,7 +437,8 @@ def build_settings(rom, region, b):
             b["region"] = region
             continue
         if k == "out_dir":
-            b["out_dir"] = ask("Output folder", b["out_dir"])
+            b["out_dir"] = ask("The game's folder; disk/ and src/ go in it "
+                               "(Enter: builds/ + the program's name)", "")
         elif k == "disk":
             s = ask("Disk image name (Enter: the next free number)", "")
             if s and not s.upper().endswith(".ST"):
@@ -475,9 +482,17 @@ def build_settings(rom, region, b):
             b["source"] = ask_yes("Also write the program as 68000 source", b["source"])
 
 
+def game_folder(rom, b):
+    """builds/smb unless another folder was given."""
+    from tools.st.__main__ import prg_name
+    return b["out_dir"] or os.path.join("builds", prg_name(rom, b["prg_name"] or None)[:-4].lower())
+
+
 def build_argv(rom, traces, b):
     argv = [sys.executable, "-m", "tools.st", rom] + traces + [
-        "--out-dir", b["out_dir"], "--region", b["region"], "--top", str(b["top"])]
+        "--region", b["region"], "--top", str(b["top"])]
+    if b["out_dir"]:
+        argv += ["--out-dir", b["out_dir"]]
     if b["prefix"]:
         argv += ["--prefix", b["prefix"]]
     if b["disk"]:
@@ -579,7 +594,9 @@ def main(argv=None):
                 continue
             ok = run_all(cmds)
             if ok:
-                print(f"\n{GREEN}Done.{OFF} Output in {b['out_dir']}/")
+                g = game_folder(rom, b)
+                print(f"\n{GREEN}Done.{OFF} The disk and program are in {g}/disk/, "
+                      f"the 68000 source in {g}/src/")
             return 0 if ok else 1
     except Quit:
         save_settings(st)

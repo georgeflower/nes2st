@@ -29,11 +29,11 @@ keeps it, q quits, Tab completes file names):
 2. **The region**: guessed from the file name ((E), (Europe): pal; else
    ntsc).
 3. **Recordings (traces)**: the ones already made for this ROM (found by
-   the ROM's checksum in `traces/`, the folder, the ROM's folder and the
-   output folder) to use or leave out, and new ones to make: random
+   the ROM's checksum in `traces/`, the folder and the ROM's folder) to use or leave out, and new ones to make: random
    buttons (a seed) or an input script from `inputs/`, how many frames,
    pictures every N frames.
-4. **Build settings**: output folder, disk image name (the next free
+4. **Build settings**: the game's folder (`builds/NAME`, with `disk/`
+   and `src/` in it), disk image name (the next free
    `GAME###.ST` from the program's name, starting at `GAME000.ST`, or
    one given), program name, first NES line shown,
    frame skipping, sideways scroll step, split delay, the 512 KB and 1 MB
@@ -281,17 +281,25 @@ python -m tools.st zelda.nes z1.json --check 150
 python -m tools.st zelda.nes z1.json --no-source  # without NAME.S + NAME.ROM
 ```
 
-Every build also writes the whole program as one 68000 source file
-(`NAME.S`, vasm's Motorola syntax; `--no-source` leaves it out: the translated game, the ST runtime and
-the work memory as a bss section) and the ROM banks it includes with
-`incbin` (`NAME.ROM`, as the program keeps them, packed banks packed).
+Everything goes in the game's folder, `builds/NAME` (NAME: the program's
+name in lower case, e.g. `builds/zelda`; `--out-dir` gives another):
+
+    builds/zelda/disk/ZELDA000.ST   the floppy image
+    builds/zelda/disk/ZELDA.PRG     the same program (and ZELDA.sym, ZELDA.DAT if any)
+    builds/zelda/src/ZELDA.S        the whole program as 68000 source
+    builds/zelda/src/ZELDA.ROM      the ROM data the source includes
+
+Every build writes the source (`--no-source` leaves it out): one file in
+vasm's Motorola syntax with the translated game, the ST runtime and the
+work memory as a bss section, and the ROM banks it includes with `incbin`
+(`NAME.ROM`, as the program keeps them, packed banks packed).
 The tool checks that the file assembles to the same program with its own
 assembler; to build it with vasm: `vasmm68k_mot -Ftos -nosym -o NAME.PRG
 NAME.S`. NAME.ROM is made from the game's ROM: keep it out of git.
 
-Writes `builds/ZELDA000.ST` (the program's name and a number), a 720 KB floppy image with the game in its
-`AUTO` folder (it starts when the ST boots from the disk), and the same
-program as `builds/ZELDA.PRG`. Each build takes the next number:
+The disk image `ZELDA000.ST` (the program's name and a number) is a 720 KB
+floppy with the game in its `AUTO` folder (it starts when the ST boots
+from the disk). Each build takes the next number:
 ZELDA001.ST, ZELDA002.ST and so on (`--disk NAME.ST` to choose one,
 `--prefix` to put other letters before the number).
 
@@ -485,7 +493,7 @@ Options worth knowing:
 ### Speed in Hatari
 
 ```
-python -m tools.st.hatari builds/ZELDA.PRG --tos emutos-512k-0.9.12/etos512k.img --start 600 --end 900
+python -m tools.st.hatari builds/zelda/disk/ZELDA.PRG --tos emutos-512k-0.9.12/etos512k.img --start 600 --end 900
 ```
 
 Starts the program in Hatari (no window, as fast as it goes) from a GEMDOS
