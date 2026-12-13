@@ -289,10 +289,10 @@ The tool checks that the file assembles to the same program with its own
 assembler; to build it with vasm: `vasmm68k_mot -Ftos -nosym -o NAME.PRG
 NAME.S`. NAME.ROM is made from the game's ROM: keep it out of git.
 
-Writes `builds/SMB000.ST` (the program's name and a number), a 720 KB floppy image with the game in its
+Writes `builds/ZELDA000.ST` (the program's name and a number), a 720 KB floppy image with the game in its
 `AUTO` folder (it starts when the ST boots from the disk), and the same
 program as `builds/ZELDA.PRG`. Each build takes the next number:
-SMB001.ST, SMB002.ST and so on (`--disk NAME.ST` to choose one,
+ZELDA001.ST, ZELDA002.ST and so on (`--disk NAME.ST` to choose one,
 `--prefix` to put other letters before the number).
 
 `--check N` first runs a test build of the program on the PC for N frames
