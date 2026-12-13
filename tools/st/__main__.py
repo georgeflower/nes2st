@@ -170,9 +170,9 @@ def main(argv=None):
     ap.add_argument("--autoplay", help="build the program to play this input script or .fm2 by "
                                        "itself (for profiling and showing bugs); the keys "
                                        "work again when it ends")
-    ap.add_argument("--source", action="store_true",
+    ap.add_argument("--source", action=argparse.BooleanOptionalAction, default=True,
                     help="also write the whole program as 68000 source (NAME.S, vasm's Motorola "
-                         "syntax) and the ROM data it includes (NAME.ROM)")
+                         "syntax) and the ROM data it includes (NAME.ROM); on unless --no-source")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("-q", "--quiet", action="store_true")
     args = ap.parse_args(argv)

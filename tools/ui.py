@@ -382,7 +382,7 @@ def pick_traces(rom, info, region, st_rom):
 BUILD_DEFAULTS = {
     "out_dir": "builds", "prefix": "", "disk": "", "prg_name": "", "top": 24,
     "max_skip": 1, "hscroll_step": 1, "split_delay": 2, "mem_limit": 400, "big_limit": 900,
-    "check": 0, "check_input": "", "source": False, "autoplay": "",
+    "check": 0, "check_input": "", "source": True, "autoplay": "",
 }
 
 
@@ -392,6 +392,9 @@ def build_settings(rom, region, b):
         b.setdefault(k, v)
     if b["prefix"] == "ZN2A":
         b["prefix"] = ""            # (the old default: now the game's name)
+    if b.get("ver", 1) < 2:
+        b["source"] = True          # (source was off by default before)
+        b["ver"] = 2
     b["region"] = region
     while True:
         prg = prg_name(rom, b["prg_name"] or None)
@@ -492,8 +495,8 @@ def build_argv(rom, traces, b):
             argv += ["--check-input", b["check_input"]]
     if b["autoplay"]:
         argv += ["--autoplay", b["autoplay"]]
-    if b["source"]:
-        argv.append("--source")
+    if not b["source"]:
+        argv.append("--no-source")
     return argv
 
 

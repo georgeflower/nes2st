@@ -278,11 +278,11 @@ test the interpreter. The bench needs `pip install unicorn`.
 
 ```
 python -m tools.st zelda.nes z1.json --check 150
-python -m tools.st zelda.nes z1.json --source     # also NAME.S + NAME.ROM
+python -m tools.st zelda.nes z1.json --no-source  # without NAME.S + NAME.ROM
 ```
 
-`--source` also writes the whole program as one 68000 source file
-(`NAME.S`, vasm's Motorola syntax: the translated game, the ST runtime and
+Every build also writes the whole program as one 68000 source file
+(`NAME.S`, vasm's Motorola syntax; `--no-source` leaves it out: the translated game, the ST runtime and
 the work memory as a bss section) and the ROM banks it includes with
 `incbin` (`NAME.ROM`, as the program keeps them, packed banks packed).
 The tool checks that the file assembles to the same program with its own

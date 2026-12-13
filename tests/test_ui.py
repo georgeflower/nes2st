@@ -38,6 +38,7 @@ class UiTest(unittest.TestCase):
         for part in ("--top 16", "--prg-name SMB", "--check 300", "--check-input inputs/smb.txt"):
             self.assertIn(part, line)
         self.assertNotIn("--max-skip", line)        # defaults are left out
+        self.assertNotIn("source", line)            # (written by default)
 
 
 if __name__ == "__main__":
