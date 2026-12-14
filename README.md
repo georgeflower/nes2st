@@ -404,6 +404,10 @@ What the program does on the ST:
   frame for every line (`lat_pass`: tiles $FD/$FE in the nametable rows on
   show, and sprites with those tiles); a tile row uses the latch it starts
   with, and a $FD/$FE tile switches the tiles after it.
+- MMC1 with CHR ROM (Tetris): the two 4 KB banks in effect (in 8 KB mode
+  an even/odd pair) are copied into the CHR buffer when the game switches
+  them; the background and the sprite cache start again then. Switches in
+  the middle of a frame show from the next frame.
 - Not done yet: the 8-sprites-a-line limit (all 64 are drawn), the
   left-column mask, MMC3's PRG mode with $C000 switched, 32 KB PRG
   splits timed by counting cycles (no sprite 0 or IRQ; Micro

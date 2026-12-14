@@ -579,6 +579,101 @@ def mmc2_rom():
     return bytes(rom + chr_)
 
 
+def mmc1_chr_rom():
+    """MMC1 with 16 KB of CHR ROM (Tetris): 4 KB mode, the background from
+    one bank and the sprites from another; the NMI switches the background
+    bank, and later goes to 8 KB mode."""
+    a = Asm(0xC000)
+    L, op = a.label, a.op
+
+    def mmc1(reg, v):
+        op("LDA", "imm", v)
+        for i in range(5):
+            op("STA", "abs", reg)
+            if i < 4:
+                op("LSR", "acc")
+    L("reset")
+    op("SEI"); op("CLD"); op("LDX", "imm", 0xFF); op("TXS")
+    op("LDA", "imm", 0); op("STA", "abs", 0x2000); op("STA", "abs", 0x2001)
+    for w in ("vw1", "vw2"):
+        L(w); op("BIT", "abs", 0x2002); op("BPL", "rel", w)
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x8000)       # reset the shift register
+    mmc1(0x8000, 0x1E)                                     # 4 KB CHR, PRG fix last, mirroring h
+    mmc1(0xA000, 1)
+    mmc1(0xC000, 3)
+    op("LDA", "imm", 0x3F); op("STA", "abs", 0x2006); op("LDA", "imm", 0); op("STA", "abs", 0x2006)
+    op("LDX", "imm", 0)
+    L("pal"); op("LDA", "absx", "paldata"); op("STA", "abs", 0x2007); op("INX")
+    op("CPX", "imm", 32); op("BNE", "rel", "pal")
+    op("LDA", "imm", 0x20); op("STA", "abs", 0x2006); op("LDA", "imm", 0); op("STA", "abs", 0x2006)
+    op("LDA", "imm", 0); op("STA", "zp", 0x11)
+    L("row"); op("LDX", "imm", 0)
+    L("col"); op("TXA"); op("CLC"); op("ADC", "zp", 0x11); op("AND", "imm", 3)
+    op("CLC"); op("ADC", "imm", 1); op("STA", "abs", 0x2007)
+    op("INX"); op("CPX", "imm", 32); op("BNE", "rel", "col")
+    op("INC", "zp", 0x11); op("LDA", "zp", 0x11); op("CMP", "imm", 30); op("BNE", "rel", "row")
+    op("LDX", "imm", 64)
+    L("attr"); op("LDA", "imm", 0xE4); op("STA", "abs", 0x2007); op("DEX"); op("BNE", "rel", "attr")
+    op("LDX", "imm", 0); op("LDA", "imm", 0xFF)
+    L("oamclr"); op("STA", "absx", 0x0200); op("INX"); op("BNE", "rel", "oamclr")
+    op("LDX", "imm", 0)
+    L("oamset"); op("LDA", "absx", "sprdata"); op("STA", "absx", 0x0200); op("INX")
+    op("CPX", "imm", 4 * 4); op("BNE", "rel", "oamset")
+    op("LDA", "imm", 0x00); op("STA", "abs", 0x2005); op("STA", "abs", 0x2005)
+    op("LDA", "imm", 0x88); op("STA", "abs", 0x2000)     # NMI, sprites at $1000
+    op("LDA", "imm", 0x1E); op("STA", "abs", 0x2001)
+    L("idle"); op("JMP", "abs", "idle")
+    L("nmi")
+    op("LDA", "imm", 2); op("STA", "abs", 0x4014)
+    op("INC", "zp", 0x10); op("LDA", "zp", 0x10); op("CMP", "imm", 4); op("BNE", "rel", "n4")
+    mmc1(0xA000, 2)                                        # background from bank 2
+    L("n4"); op("LDA", "zp", 0x10); op("CMP", "imm", 10); op("BNE", "rel", "same")
+    mmc1(0x8000, 0x0E)                                     # 8 KB mode: chr0 = 1 -> banks 0, 1
+    mmc1(0xA000, 1)
+    L("same")
+    op("LDA", "imm", 0); op("STA", "abs", 0x2005); op("STA", "abs", 0x2005)
+    op("RTI")
+    L("irq"); op("RTI")
+    L("paldata"); a.byte(*PALETTE)
+    L("sprdata"); a.byte(40, 1, 0x00, 60, 60, 2, 0x01, 100, 120, 3, 0x02, 140, 160, 4, 0x41, 200)
+    code = bytearray(a.assemble())
+    code += bytes(0x4000 - len(code))
+    lab = a.labels
+    code[0x3FFA:0x4000] = bytes([lab["nmi"] & 0xFF, lab["nmi"] >> 8, lab["reset"] & 0xFF,
+                                 lab["reset"] >> 8, lab["irq"] & 0xFF, lab["irq"] >> 8])
+    chr_ = bytearray()
+    for k in range(4):                  # 4 KB banks: tiles 1-4 differ from bank to bank
+        bank = bytearray(0x1000)
+        for t in range(1, 5):
+            for r in range(8):
+                bank[t * 16 + r] = (t * 37 + k * 91 + r * 13) & 0xFF
+                bank[t * 16 + 8 + r] = (t * 59 + k * 17 + r * 7) & 0xFF
+        chr_ += bank
+    rom = bytearray(ines([bytes(0x4000), bytes(code)], mapper=1))
+    rom[5] = len(chr_) // 0x2000
+    return bytes(rom + chr_)
+
+
+class Mmc1ChrTest(unittest.TestCase):
+    def test_picture(self):
+        rom = mmc1_chr_rom()
+        h = StHarness(build_program(rom, trace_of(rom, 20), test=True))
+        done = 0
+        for frames in (4, 9, 16):           # (pictures that stay the same a few frames)
+            with self.subTest(frames=frames):
+                h.run_frames(frames - done)
+                done = frames
+                got = h.rgb()
+                want = expected_picture(rom, frames, 24)
+                bad = [i for i in range(len(got)) if got[i] != want[i]]
+                if bad:
+                    path = os.path.join(tempfile.gettempdir(), "st_mmc1chr.png")
+                    h.save_png(path)
+                    i = bad[0]
+                    self.fail(f"{len(bad)} pixels differ, first at x={i % 320} y={i // 320}: "
+                              f"${got[i]:03X} not ${want[i]:03X} (picture in {path})")
+
+
 class Mmc2Test(unittest.TestCase):
     def test_picture(self):
         rom = mmc2_rom()

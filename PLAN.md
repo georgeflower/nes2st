@@ -645,6 +645,13 @@ Fixed (Dec 2026): Tetris stopped with "the nmi handler was not found":
 its NMI vector points into the switched window ($8005). The handler's
 bank now comes from the traces' interrupt list.
 
+MMC1 CHR ROM banks (Dec 2026): Tetris showed the wrong tiles. MMC1 boards
+with CHR ROM (not CHR RAM, as Zelda) had only the first 8 KB, never
+switched. Now `mmc1_apply` copies the 4 KB banks in effect into `chr` when
+they change (`chr4_lo`, `chr4_hi`). Tetris runs at 60 frames a second in
+play. Test: `Mmc1ChrTest` (4 KB mode, a switch, then 8 KB mode).
+`inputs/tetris.txt` gets it from the title into a game.
+
 ## 5. Hooks: where the ST-native work lives
 
 ```

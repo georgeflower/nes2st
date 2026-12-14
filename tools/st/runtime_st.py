@@ -59,7 +59,7 @@ def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, ch
               "mmc1_ctrl", "mmc1_chr0", "mmc1_chr1", "mmc1_prg", "rmw2", "phase", "in_nmi",
               "top_ctrl", "top_mask", "top_finex", "split_flag", "wrote2006", "flip_state",
               "quit", "joy", "ikbd_left", "ikbd_kind", "rg_fx", "rg_ctrl", "cur_bank", "nmi_s",
-              "chr8_cur"]
+              "chr8_cur", "chr4_lo", "chr4_hi"]
     out = [("vars", 20, 4), ("chr_regs", 8, 2), ("chr_old", 8, 2), ("lat_start", 2, 2),
            ("lat_line", 240, 2), ("lat_old", 240, 2), ("kh_y", 2, 2), ("bg_pg", 16, 4),
            ("bg_lst", 2, 2), ("rt_cache", 256, 2), ("strig", 65 * 4, 2), ("sc_ptr", 4, 4),
@@ -356,6 +356,8 @@ class StSource:
 .chr:
     move.l  (a0)+,(a1)+
     dbra    d0,.chr"""
+            if self.mapper == 1:
+                chr_copy += "\n    move.b  #1,chr4_hi          ; (MMC1: 4 KB banks 0 and 1 in chr)"
         if self.test:
             os_in = """    bsr.w   clear_bss
     lea     stack_top,sp"""
@@ -1850,6 +1852,7 @@ mmc1_full:
     move.b  d5,mmc1_chr1
 ; mmc1_apply: mirroring and the bank at $8000 from the registers
 mmc1_apply:
+@@MMC1_CHR@@
     move.b  mmc1_ctrl,d6
     bsr.w   set_mirroring
     move.b  mmc1_ctrl,d5
@@ -1985,9 +1988,62 @@ mmc1_apply:
     movem.l (sp)+,d0-d1
     rts"""
         tail = tail.replace("{mmc1_5}", mmc1_5)
-        return "\n; ---------------------------------------------------------------------------\n" \
-               "; mapper\n; ---------------------------------------------------------------------------\n" \
-               + body + tail
+        out = "\n; ---------------------------------------------------------------------------\n" \
+              "; mapper\n; ---------------------------------------------------------------------------\n" \
+              + body + tail
+        return out.replace("@@MMC1_CHR@@", self.mmc1_chr_code())
+
+    def mmc1_chr_code(self):
+        """MMC1 with CHR ROM: the 4 KB banks in effect for $0000 and $1000
+        (8 KB mode: an even/odd pair) are copied into chr when they change
+        (Tetris switches them between its screens)."""
+        if self.chr_ram:
+            return ""
+        nb = max(1, self.chr_banks)
+        mask = (1 << (nb - 1).bit_length()) - 1 if nb > 1 else 0
+        return f"""    movem.l d0-d1/d5/a0-a1,-(sp)
+    move.b  mmc1_chr0,d0
+    move.b  d0,d1
+    btst    #4,mmc1_ctrl
+    bne.s   .c4
+    andi.b  #$1E,d0             ; 8 KB mode: chr0 picks an even/odd pair
+    move.b  d0,d1
+    ori.b   #1,d1
+    bra.s   .cm
+.c4:
+    move.b  mmc1_chr1,d1
+.cm:
+    andi.b  #{mask},d0
+    andi.b  #{mask},d1
+    lea     chr,a1
+    cmp.b   chr4_lo,d0
+    beq.s   .chi
+    move.b  d0,chr4_lo
+    bsr.s   .copy
+.chi:
+    lea     chr+$1000,a1
+    move.b  d1,d0
+    cmp.b   chr4_hi,d0
+    beq.s   .cdone
+    move.b  d0,chr4_hi
+    bsr.s   .copy
+    bra.s   .cdone
+.copy:                          ; d0.b = 4 KB bank -> a1
+    moveq   #0,d5
+    move.b  d0,d5
+    moveq   #12,d0
+    lsl.l   d0,d5
+    lea     chr_rom,a0
+    adda.l  d5,a0
+    move.w  #$3FF,d0
+.cl:
+    move.l  (a0)+,(a1)+
+    dbra    d0,.cl
+    st      chr_dirty
+    addq.w  #1,chr_gen
+    rts
+.cdone:
+    movem.l (sp)+,d0-d1/d5/a0-a1"""
 
     # ------------------------------------------------------------------------
     def frame(self):

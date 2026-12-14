@@ -410,7 +410,7 @@ def _assemble(cart, nes, tr, entries, game_src, kw, plan, log, chr_plan=None):
         chr_rom = b"".join(chr_blobs)
     else:
         # (CNROM, GxROM: every 8 KB bank, copied into chr when the game picks one)
-        chr_rom = b"" if cart.chr_ram else bytes(cart.chr if cart.mapper in (3, 66)
+        chr_rom = b"" if cart.chr_ram else bytes(cart.chr if cart.mapper in (1, 3, 66)
                                                   else cart.chr[:0x2000])
     blobs = []
     for b in range(nbanks):
