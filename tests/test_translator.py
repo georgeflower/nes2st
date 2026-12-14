@@ -349,7 +349,50 @@ def tasks_rom():
     return ines([bytes(code)], mapper=0)
 
 
+def fill_rom():
+    """VRAM fill loops (STA/STX $2007; DEX/DEY; BNE), which the translator
+    does in one ppu_fill call: VRAM, the registers and the flags afterwards
+    must come out as on the NES. One loop starts at 0 (256 writes)."""
+    a = Asm(0xC000)
+    L, op = a.label, a.op
+    L("reset")
+    op("SEI"); op("LDX", "imm", 0xFF); op("TXS")
+    L("vw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vw")
+    op("LDA", "imm", 0x20); op("STA", "abs", 0x2006); op("LDA", "imm", 0x10); op("STA", "abs", 0x2006)
+    op("LDA", "imm", 0x5A); op("LDX", "imm", 40)
+    L("f1"); op("STA", "abs", 0x2007); op("DEX"); op("BNE", "rel", "f1")
+    op("PHP"); op("PLA"); op("STA", "zp", 0x30); op("STX", "zp", 0x31)
+    op("LDA", "imm", 0x23); op("STA", "abs", 0x2006); op("LDA", "imm", 0x00); op("STA", "abs", 0x2006)
+    op("LDX", "imm", 0x77); op("LDY", "imm", 0)
+    L("f2"); op("STX", "abs", 0x2007); op("DEY"); op("BNE", "rel", "f2")
+    op("STY", "zp", 0x32); op("STX", "zp", 0x33)
+    op("LDA", "imm", 0x20); op("STA", "abs", 0x2006); op("LDA", "imm", 0x0E); op("STA", "abs", 0x2006)
+    op("LDA", "abs", 0x2007); op("LDY", "imm", 0)
+    L("rd"); op("LDA", "abs", 0x2007); op("STA", "absy", 0x0300); op("INY"); op("BNE", "rel", "rd")
+    op("LDA", "imm", 0x23); op("STA", "abs", 0x2006); op("LDA", "imm", 0xF8); op("STA", "abs", 0x2006)
+    op("LDA", "abs", 0x2007); op("LDY", "imm", 0)
+    L("rd2"); op("LDA", "abs", 0x2007); op("STA", "absy", 0x0400); op("INY"); op("CPY", "imm", 16)
+    op("BNE", "rel", "rd2")
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    L("main"); op("JMP", "abs", "main")
+    L("nmi"); op("INC", "zp", 0x41); op("RTI")
+    code = bytearray(a.assemble())
+    code += bytes(0x4000 - len(code))
+    n, r = a.labels["nmi"], a.labels["reset"]
+    code[0x3FFA:0x4000] = bytes((n & 0xFF, n >> 8, r & 0xFF, r >> 8, n & 0xFF, n >> 8))
+    return ines([bytes(code)], mapper=0)
+
+
 class TranslatorTest(unittest.TestCase):
+    def test_vram_fill_idiom(self):
+        rom = fill_rom()
+        tr = trace_of(rom, 10)
+        built = build(rom, tr)
+        self.assertEqual(len(built[1].idioms), 2)
+        res = run(rom, tr, 6, lambda f: 0, built=built)
+        self.assertIsNone(res.error)
+        self.assertTrue(res.ok, "\n".join(res.lines))
+
     def test_tasks_with_their_own_stacks(self):
         rom = tasks_rom()
         tr = trace_of(rom, 40)

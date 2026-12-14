@@ -16,7 +16,7 @@ import re
 
 from unicorn import Uc, UcError, UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, UC_HOOK_CODE, \
     UC_HOOK_MEM_WRITE
-from unicorn.m68k_const import (UC_CPU_M68K_M68000, UC_M68K_REG_PC, UC_M68K_REG_A0,
+from unicorn.m68k_const import (UC_CPU_M68K_M68000, UC_M68K_REG_D5, UC_M68K_REG_PC, UC_M68K_REG_A0,
                                 UC_M68K_REG_A2, UC_M68K_REG_A3, UC_M68K_REG_A4,
                                 UC_M68K_REG_A5, UC_M68K_REG_A6, UC_M68K_REG_A7,
                                 UC_M68K_REG_D0, UC_M68K_REG_D6, UC_M68K_REG_D7,
@@ -324,6 +324,10 @@ class Translated:
         uc, io = self.uc, self.io
         a0 = uc.reg_read(UC_M68K_REG_A0) & 0xFFFF
         d7 = uc.reg_read(UC_M68K_REG_D7)
+        if name.startswith("io_r") and name != "io_read":
+            name = "io_read"            # (one register's entry: a0 holds the address)
+        elif name.startswith("io_w2"):
+            name = "io_write"
         if name == "io_read":
             v = io.bus.read(a0)
             self._d7((d7 & ~0xFF) | v)
@@ -358,6 +362,10 @@ class Translated:
             self._d7(d7 & ~0xFF)
         elif name == "hook_wait" and self.in_nmi:
             pass
+        elif name == "ppu_fill":
+            n = uc.reg_read(UC_M68K_REG_D5) & 0xFFFF
+            for _ in range(n):
+                io.bus.write(0x2007, d7 & 0xFF)
         elif name in ("hook_txs", "hook_nmi_now"):
             pass                # (an NMI that never returns is only handled on the ST)
         elif name in YIELDS or name == "hook_wait":

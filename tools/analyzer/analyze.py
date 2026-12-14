@@ -215,6 +215,9 @@ class Analysis:
         the 68000 one off too (self.pull_pops: PLA location -> frames)."""
         if entry in self.droppers:
             return False            # (the traces say how: that wins)
+        e = self.instrs.get(entry)
+        if e is not None and e.traced:
+            return False            # (it ran, and never took a caller's address: trust that)
         cache = self.__dict__.setdefault("_pull_cache", {})
         if entry in cache:
             return cache[entry]
@@ -234,6 +237,9 @@ class Analysis:
                 if depth < 0 and depth % 2 == 0:
                     pops[loc] = -depth // 2     # a whole return address gone
             elif mn in ("PHA", "PHP"):
+                if depth < 0:
+                    pops = {}           # puts something back: passing arguments, not this
+                    break
                 depth += 1
             elif mn in ("RTS", "RTI", "BRK", "TXS", "TSX") or (mn == "JMP" and ins.mode != ABS):
                 continue

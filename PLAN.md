@@ -605,6 +605,42 @@ opponents), MMC3's other PRG mode.
 3. Scrolling: move what is on the screen and draw only the new column/row.
 4. Sprites behind the background, the 8-sprites-a-line limit, sound.
 
+### Hand-written routines for common patterns (Dec 2026)
+
+Goal: generic speed-ups that help every game, no per-game work. Measured in
+Hatari with autoplay scripts: NES frames reached between two VBLs (fair,
+since a faster build gets further into the game in the same time).
+
+Done:
+- `ram_exits`: ROM code entered from RAM/WRAM code goes into the dispatch
+  table. Kid Icarus called the interpreter's `find` about 3200 times per
+  100 frames (11% of the time); now about 230. Kid Icarus in play: 34.2 ->
+  43.0 and 27.8 -> 37.0 frames a second (two windows).
+- Direct entries for fixed I/O addresses (`io_w2000`..`io_w2007`,
+  `io_r2002`, `io_r2007`, `io_r4016`).
+- VRAM fill loops -> `ppu_fill` (writes nametable runs straight into
+  ntram, marks only changed bytes via `nt_mark`). Checked against the
+  plain translation: NES RAM and ntram the same for 800-1500 NMIs in
+  Super Mario Bros., Kid Icarus, Dragon Power and Faxanadu.
+- `LDA (zp),Y` from ROM: no `tst.w` (the `add.w` already set N).
+- Pullers fix: routines the traces saw being called are not taken for
+  "pulls its return address" routines (Kid Icarus crashed at $8092).
+
+Frames reached, VBL 300 to the end of the window (before -> after):
+Super Mario Bros. 385 -> 387, Faxanadu 1834 -> 1861, Little Nemo 2985 ->
+3002, Dragon Power 2116 -> 2128, Fire Emblem 650 -> 657.
+
+Looked at and left: sprite drawing. The inner loop is bound by the
+`movep` read-modify-write of the screen (about half its time); the shifts
+and masks could lose about 5% of it with a rotate trick, 1-2% of a frame.
+Pre-shifted sprites would need 8 times the cache. Not worth it now.
+
+What still costs the most is drawing the background while it scrolls
+sideways (`line_fx`, 55-64% in Super Mario Bros.): each new fine-scroll
+position redraws every line. `--hscroll-step 8` or `16` is the way out
+for now (Super Mario Bros. 9 -> 22 frames a second at 8); reusing the
+lines shifted by whole bytes is the next step.
+
 ## 5. Hooks: where the ST-native work lives
 
 ```

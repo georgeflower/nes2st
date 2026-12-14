@@ -234,6 +234,22 @@ and the traces, nothing per game):
   from a JSR (`rts_returns`), is a jump even when the code around it is
   called with JSR.
 
+Common patterns done by hand-written routines instead (generic, found in
+any game by their shape; `--no-idioms` turns them off to compare):
+
+- VRAM fill loops: `STA`/`STX`/`STY $2007`, `DEX`/`DEY`, `BNE` back. The
+  whole loop is one call to `ppu_fill`, which writes a run inside one
+  nametable straight into the ST's copy and marks only the bytes that
+  changed. Registers and flags come out as after the loop.
+- Fixed PPU, APU and controller addresses (`STA $2007`, `LDA $2002`,
+  `LDA $4016`) call their own entry (`io_w2007`, `io_r2002`, ...) instead
+  of the general `io_read`/`io_write`, which first has to find out which
+  register it is.
+- ROM code reached straight from code the game copied into RAM (Kid
+  Icarus runs routines from WRAM): the tracer notes these (`ram_exits`)
+  and they go into the dispatch table, so they run as translated code
+  instead of in the interpreter.
+
 The output is also assembled once with a small built-in 68000 assembler
 (`tools/m68k/asm.py`) as a check; it covers the subset the translator writes.
 
@@ -486,6 +502,9 @@ Options worth knowing:
   exact scroll comes back as soon as it stops. Zelda: 16 (its screen
   scroll went from 6-7 to about 30 frames a second); default 1: exact.
   8 is allowed too but gains little.
+- `--no-idioms`: translate the common patterns (VRAM fill loops, see
+  Translator) instruction by instruction, as before. For comparing speed
+  or looking for a bug.
 - `--autoplay play.txt` (or an .fm2): the program plays those buttons by
   itself, frame by frame, then the keys take over. Good for profiling in
   Hatari and for showing a bug on a real ST.

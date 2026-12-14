@@ -43,6 +43,8 @@ class Tracer:
         self.txs_dropped = defaultdict(int)       # JSR site whose frame a TXS left behind
         self.int_dropped = defaultdict(int)       # TXS site that threw an interrupt's frame away
         self.nmi_now = defaultdict(int)           # $2000 write site that let the NMI in at once
+        self.ram_exits = set()                    # ROM code reached straight from RAM code
+        self._prev_r = None
         self.drop_sites = defaultdict(set)        # instruction -> JSR sites whose frames it dropped (together)
         self.rti_jumps = defaultdict(set)         # RTI that does not return to the interrupted code
         self.interrupts = defaultdict(set)        # "nmi"/"irq" -> handler locations
@@ -101,6 +103,9 @@ class Tracer:
         sh = self._shadow
         if r == "ram" or r == "wram":
             self._note_ram_code(site, pc, opcode, mode)
+        elif self._prev_r in ("ram", "wram"):
+            self.ram_exits.add(site)        # ROM code that code in RAM went to
+        self._prev_r = r
 
         m = self.nes.mapper
         if self._chr_frame != self.nes.frame:
@@ -288,6 +293,7 @@ class Tracer:
             "txs_dropped": dict(sorted(self.txs_dropped.items())),
             "int_dropped": dict(sorted(self.int_dropped.items())),
             "nmi_now": dict(sorted(self.nmi_now.items())),
+            "ram_exits": sorted(self.ram_exits),
             "drop_sites": sets(self.drop_sites),
             "interrupts": sets(self.interrupts),
             "stack_sites": sets(self.stack_sites),
@@ -343,6 +349,7 @@ def merge(a, b):
         if k in rc and rc[k] != v:
             changed.add(k)
         rc.setdefault(k, v)
+    out["ram_exits"] = sorted(set(a.get("ram_exits", [])) | set(b.get("ram_exits", [])))
     if "rts_returns" in a and "rts_returns" in b:
         out["rts_returns"] = sorted(set(a["rts_returns"]) | set(b["rts_returns"]))
     else:

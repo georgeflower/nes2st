@@ -49,6 +49,12 @@ HOOKS = [
                       # above the one it came in at means it will not return
     "hook_nmi_now",   # after a $2000 write the traces saw the NMI come in at
                       # once after (turned on in vblank): run it now if it is on
+    # io_write / io_read for one known register (a0.w = address as well):
+    # no decoding of the address
+    "io_w2000", "io_w2001", "io_w2002", "io_w2003",
+    "io_w2004", "io_w2005", "io_w2006", "io_w2007",
+    "io_r2002", "io_r2007", "io_r4016",
+    "ppu_fill",       # d7.b = value, d5.w = count (1-256): that many $2007 writes
 ]
 
 KEY_RAM = 0x40

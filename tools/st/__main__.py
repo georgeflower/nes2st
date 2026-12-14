@@ -175,9 +175,14 @@ def main(argv=None):
     ap.add_argument("--source", action=argparse.BooleanOptionalAction, default=True,
                     help="also write the whole program as 68000 source (NAME.S, vasm's Motorola "
                          "syntax) and the ROM data it includes (NAME.ROM); on unless --no-source")
+    ap.add_argument("--no-idioms", action="store_true",
+                    help="translate every loop instruction by instruction, without the "
+                         "hand-written routines for common loops (to compare)")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("-q", "--quiet", action="store_true")
     args = ap.parse_args(argv)
+    if args.no_idioms:
+        os.environ["NES2ST_NO_IDIOMS"] = "1"
     log = Log(quiet=args.quiet, verbose=args.verbose)
     for p in [args.rom] + args.traces + [x for x in (args.check_input, args.autoplay) if x]:
         if not os.path.exists(p):

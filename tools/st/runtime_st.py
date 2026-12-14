@@ -225,7 +225,7 @@ class StSource:
         return f"    move.w  #${addr:04X},d7\n    {how}     interp"
 
     def source(self):
-        src = "\n".join([self.system(), self.hooks(), self.ppu(), self.mapper_code(),
+        src = "\n".join([self.system(), self.hooks(), self.io_entries(self.ppu()), self.mapper_code(),
                           self.chr_bank_code(),
                           self.frame(), self.render(), self.sprites(), self.interrupts(),
                           self.sound(),
@@ -759,6 +759,24 @@ hook_txs:
 """
 
     # ------------------------------------------------------------------------
+    def io_entries(self, code):
+        """io_write and io_read with their local labels made global (iow_...,
+        ior_...), and an entry for each PPU register the translator calls
+        straight (io_w2000 ... io_w2007, io_r2002, io_r2007, io_r4016): no
+        decoding of the address."""
+        code = globalize(code, "io_write", "iow_")
+        code = globalize(code, "io_read", "ior_")
+        ent = []
+        for r in range(8):
+            target = {0: "iow_w0", 1: "iow_w1", 3: "iow_w3", 4: "iow_w4", 5: "iow_w5",
+                      6: "iow_w6", 7: "iow_w7"}.get(r, "iow_out2")
+            ent += [f"io_w{0x2000 + r:04X}:", "    movem.l d5-d6,-(sp)",
+                    "    move.b  d7,ppu_openbus", f"    bra.w   {target}"]
+        ent += ["io_r2002:", "    move.l  d6,-(sp)", "    bra.w   ior_r2",
+                "io_r2007:", "    move.l  d6,-(sp)", "    bra.w   ior_r7",
+                "io_r4016:", "    move.l  d6,-(sp)", "    move.w  a0,d6", "    bra.w   ior_apu"]
+        return code + "\n; PPU registers by number (from the translator)\n" + "\n".join(ent) + "\n"
+
     def ppu(self):
         pad_hook = "    bsr.w   test_pad\n" if self.test else ""
         chr_write = "" if self.chr_ram else "    bra.w   .w7i      ; CHR ROM"
@@ -807,6 +825,105 @@ vram_ptr:
     move.b  0(a0,d6.w),d6
     lea     nes_pal,a0
     adda.w  d6,a0
+    rts
+
+; ppu_fill: d7.b = value, d5.w = count (1-256): that many $2007 writes. A
+; run with +1 steps inside one nametable goes straight into ntram (rows
+; marked once, only if a byte changed); anything else goes one by one.
+ppu_fill:
+    movem.l d0-d6/a0-a1,-(sp)
+.next:
+    tst.w   d5
+    beq.w   .done
+    move.w  ppu_v,d6
+    andi.w  #$3FFF,d6
+    cmpi.w  #$2000,d6
+    bcs.w   .one
+    cmpi.w  #$3F00,d6
+    bcc.w   .one
+    btst    #2,ppu_ctrl
+    bne.w   .one
+    move.w  d6,d1
+    andi.w  #$3FF,d1            ; offset in the page
+    move.w  #$400,d2
+    sub.w   d1,d2               ; room left in the page
+    cmp.w   d5,d2
+    bls.s   .r
+    move.w  d5,d2               ; d2 = this run
+.r:
+    bsr.w   vram_ptr            ; a0 = its first byte in ntram
+    move.w  d2,d4
+    subq.w  #1,d4
+.f:
+    cmp.b   (a0)+,d7
+    beq.s   .s
+    move.b  d7,-1(a0)
+    subq.l  #1,a0
+    move.w  d5,d3
+    bsr.w   nt_mark             ; mark just this byte's column
+    move.w  d3,d5
+    addq.l  #1,a0
+.s:
+    dbra    d4,.f
+.adv:
+    move.w  ppu_v,d0
+    add.w   d2,d0
+    andi.w  #$7FFF,d0
+    move.w  d0,ppu_v
+    sub.w   d2,d5
+    bra.w   .next
+.one:
+    movea.w #$2007,a0
+    bsr.w   io_w2007
+    subq.w  #1,d5
+    bra.w   .next
+.done:
+    movem.l (sp)+,d0-d6/a0-a1
+    rts
+
+; nt_mark: a0 = a nametable byte in ntram that changed: mark its column
+; in its row (attribute bytes: their 4 columns of 4 rows). Uses d5-d6/a1.
+nt_mark:
+    st      any_dirty
+    move.l  a0,d6
+    subi.l  #ntram,d6
+    move.w  d6,d5
+    andi.w  #$3FF,d5
+    lea     rowdirty,a1
+    cmpi.w  #$3C0,d5
+    bcc.s   .at
+    lsr.w   #3,d6
+    andi.w  #$FFFC,d6
+    adda.w  d6,a1
+    move.w  d5,d6
+    lsr.w   #3,d6
+    andi.w  #3,d6
+    neg.w   d6
+    bset    d5,3(a1,d6.w)
+    rts
+.at:
+    andi.w  #$400,d6
+    lsr.w   #3,d6
+    adda.w  d6,a1
+    subi.w  #$3C0,d5
+    move.w  d5,d6
+    andi.w  #$38,d6
+    add.w   d6,d6
+    adda.w  d6,a1
+    andi.w  #7,d5
+    move.w  d5,d6
+    lsr.w   #1,d6
+    neg.w   d6
+    lea     3(a1,d6.w),a1
+    moveq   #$0F,d6
+    btst    #0,d5
+    beq.s   .lo
+    moveq   #-16,d6
+.lo:
+    or.b    d6,(a1)
+    or.b    d6,4(a1)
+    or.b    d6,8(a1)
+    or.b    d6,12(a1)
     rts
 
 ; v_inc: v += 1 or 32 after a $2007 access. Uses d6.
@@ -4864,6 +4981,20 @@ rom_msg:
 _msg = b"Cannot read the game's .DAT file (it goes next to the program).\r\nPress a key.\r\n\0"
 LOAD_ROM = LOAD_ROM.replace("@@ROM_MSG@@", "\n".join(
     "    dc.b    " + ",".join(str(b) for b in _msg[i:i + 16]) for i in range(0, len(_msg), 16)))
+
+
+def globalize(code, func, prefix):
+    """The local labels (.name) of routine func in code, renamed prefix+name
+    so code outside it can branch to them."""
+    import re
+    start = code.index(f"\n{func}:") + 1
+    m = re.compile(r"^[A-Za-z_]\w*:", re.M).search(code, start + len(func) + 1)
+    end = m.start() if m else len(code)
+    body = code[start:end]
+    names = set(re.findall(r"^\.(\w+):", body, re.M))
+    body = re.sub(r"(?<![\w.])\.(\w+)\b",
+                  lambda mm: prefix + mm.group(1) if mm.group(1) in names else mm.group(0), body)
+    return code[:start] + body + code[end:]
 
 
 def latch165(code):

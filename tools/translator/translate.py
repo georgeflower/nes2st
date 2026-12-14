@@ -10,6 +10,7 @@ is used only by the branch right after the instruction that sets it, the
 branch tests the 68000 condition codes directly and the flag is not stored.
 """
 
+import os
 from collections import defaultdict
 
 from tools.analyzer.analyze import (DEFS, USES, BRANCHES, FN, FZ, FC, FV, ALL,
@@ -29,6 +30,21 @@ BRANCH = {"BEQ": (FZ, True), "BNE": (FZ, False), "BMI": (FN, True), "BPL": (FN, 
 INVERT = {"eq": "ne", "ne": "eq", "mi": "pl", "pl": "mi", "cs": "cc", "cc": "cs",
           "vs": "vc", "vc": "vs"}
 CCR_NZ = {FN: "mi", FZ: "eq"}
+
+
+def io_write_label(addr):
+    """The io_write entry for a write to addr: PPU registers have their own."""
+    if 0x2000 <= addr < 0x4000:
+        return f"io_w{0x2000 + (addr & 7):04X}"
+    return "io_write"
+
+
+def io_read_label(addr):
+    if 0x2000 <= addr < 0x4000 and addr & 7 in (2, 7):
+        return f"io_r{0x2000 + (addr & 7):04X}"
+    if addr == 0x4016:
+        return "io_r4016"
+    return "io_read"
 
 
 class TranslateError(Exception):
@@ -86,6 +102,8 @@ class Translator:
         self.ram_changed = {parse_loc(s) for s in an.trace.get("ram_code_changed", [])}
         self._mmc1_runs()
         self._mixed_drops()
+        self.idioms = {} if (getattr(an, "no_idioms", False) or os.environ.get("NES2ST_NO_IDIOMS")) \
+            else self._find_idioms()
 
     @staticmethod
     def _sort_key(loc):
@@ -279,6 +297,10 @@ class Translator:
         d = {l for l in an.entries if l in an.instrs}
         d |= {l for l in an.functions if l in an.instrs}
         d |= self._own_conts()
+        d |= self._trick_returns()
+        # ROM code that code in RAM jumps or returns to (the interpreter runs
+        # that RAM code, then goes on through this table)
+        d |= {parse_loc(x) for x in an.trace.get("ram_exits", [])} & set(an.instrs)
         for ents in an.jump_tables.values():
             d |= {e for e in ents if e in an.instrs}
         for locs in an.site_banks.values():
@@ -485,7 +507,7 @@ class Translator:
                 self.o("jsr mem_read")
                 return "d7"
             self.o(f"movea.w #{h16(v)},a0")
-            self.o("jsr io_read")
+            self.o(f"jsr {io_read_label(v)}")
             return "d7"
         if m in (ABSX, ABSY):
             r = "d1" if m == ABSX else "d2"
@@ -509,7 +531,8 @@ class Translator:
             if reg == "rom":           # cartridge ROM: no call for the usual case
                 self.n_local += 1
                 n = self.n_local
-                self.o(f"tst.w d7")
+                if ins.mode != INDY:    # (add.w d2,d7 already set N)
+                    self.o("tst.w d7")
                 self.o(f"bpl.s .p{n}s")
                 if self.fixed_start < 0x10000:
                     self.o(f"cmpi.w #{h16(self.fixed_start)},d7")
@@ -591,7 +614,7 @@ class Translator:
         d = self.dst(ins)
         if d is None:
             self.o(f"move.b {reg},d7")
-            self.o("jsr io_write")
+            self.o(f"jsr {io_write_label(ins.operand) if ins.mode == ABS else 'io_write'}")
         elif d == "mem":
             self.o(f"move.b {reg},d7")
             self.o("jsr mem_write")
@@ -1048,6 +1071,59 @@ class Translator:
                 and an.is_switched(ins.loc[1]) and ins.mn.startswith("ST")
                 and ins.mode in (ABS, ABSX, ABSY) and ins.operand >= 0x8000)
 
+    # -- idioms: loops done by a hand-written routine --------------------------
+    def _find_idioms(self):
+        """Loops whose whole work one runtime routine does faster. Each is
+        matched exactly (instructions, registers, where it goes after);
+        loc of the loop's first instruction -> (kind, details)."""
+        an = self.an
+        out = {}
+        for l, ins in an.instrs.items():
+            if ins.mn not in ("STA", "STX", "STY") or ins.mode != ABS or ins.operand != 0x2007:
+                continue
+            # VRAM fill: STA $2007 / DEY (or DEX) / BNE back to the STA
+            n1 = an.instrs.get((l[0], l[1] + 3))
+            n2 = an.instrs.get((l[0], l[1] + 4))
+            if n1 is None or n2 is None or n1.mn not in ("DEX", "DEY") or n2.mn != "BNE":
+                continue
+            if self._branch_target(n2) != l:
+                continue
+            src = ins.mn[2]
+            cnt = n1.mn[2]
+            if src == cnt:
+                continue            # (the value changes as it counts)
+            if not self.single_pred((l[0], l[1] + 3), l) or not self.single_pred(n2.loc, n1.loc):
+                continue
+            out[l] = ("fill", REG[src], REG[cnt], n2.loc, (l[0], l[1] + 6))
+        if out:
+            self.log.info(f"Idioms: {len(out)} VRAM fill loop(s) done by ppu_fill")
+        return out
+
+    def _branch_target(self, ins):
+        an = self.an
+        l = ins.loc
+        return an.resolve(l, ins.target()) if l[0].startswith("b") else (l[0], ins.target())
+
+    def emit_idiom(self, l):
+        kind = self.idioms[l][0]
+        if kind == "fill":
+            _, src, cnt, br, exit_ = self.idioms[l]
+            self.o(f"; idiom: VRAM fill")
+            self.o(f"move.b {src},d7")
+            self.o("move.l d5,-(sp)")          # (d5 holds the carry)
+            self.o("moveq #0,d5")
+            self.o(f"move.b {cnt},d5")
+            self.o(f"bne.s .if{l[1]:04X}")
+            self.o("move.w #256,d5")
+            self.lines.append(f".if{l[1]:04X}:")
+            self.o("movea.w #$2007,a0")
+            self.o("jsr ppu_fill")
+            self.o("move.l (sp)+,d5")
+            self.o(f"moveq #0,{cnt}")
+            if self.an.live_out.get(br, ALL) & NZ:
+                self.o("moveq #0,d4")      # Z set, N clear, as after the last DEY
+            self.o(f"jmp {self.lbl(exit_)}")
+
     def _same_in_every_bank(self, loc):
         """Is the code from loc on to its RTS, RTI or JMP () the same in
         every bank the window can hold? Then going on in the old bank's
@@ -1083,6 +1159,27 @@ class Translator:
                     break
         self._same_cache[key] = ok
         return ok
+
+    def _trick_returns(self):
+        """An RTS that is sometimes a jump pops its address from the NES stack
+        and goes through the dispatcher, also when it is an ordinary return:
+        where the calls to its routine go on must be in the table, or the
+        interpreter runs them."""
+        an = self.an
+        sites = {parse_loc(x) for x in an.trace.get("rts_jumps", {})}
+        if not sites:
+            return set()
+        entries = {e for e, body in an.functions.items() if body & sites}
+        out = set()
+        for l, ins in an.instrs.items():
+            if ins.mn != "JSR" or ins.mode != ABS:
+                continue
+            t = an.resolve(l, ins.operand) if l[0].startswith("b") else (l[0], ins.operand)
+            if t in entries:
+                c = (l[0], (l[1] + 3) & 0xFFFF)
+                if c in an.instrs:
+                    out.add(c)
+        return out
 
     def _own_conts(self):
         """Where code goes on after those: dispatched, so in the table, in
@@ -1339,6 +1436,8 @@ class Translator:
             ccr_in = prev_ccr if (prev_loc is not None and self.single_pred(l, prev_loc)) else {}
             if not (prev_loc is not None and self.single_pred(l, prev_loc)):
                 self.a0_lea = None
+            if l in self.idioms:
+                self.emit_idiom(l)
             start = len(out)
             ccr = {}
             falls = True
