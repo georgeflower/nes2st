@@ -1570,6 +1570,10 @@ class Translator:
                                an.trace.get("interrupts", {}).get(name, [])
                                if parse_loc(s)[1] == addr})
                 seen = [l for l in seen if l in an.instrs]
+                if not seen:        # not in the interrupt list: wherever it was decoded
+                    seen = sorted(l for l in an.instrs
+                                  if l[1] == addr and l[0].startswith("b")
+                                  and an.win_of(addr) in an.switched)
                 if len(seen) > 1 and name not in self._entry_warned:
                     self._entry_warned.add(name)
                     self.warnings.append(

@@ -174,7 +174,17 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
     entries = entries_of(tr, game_src)
     for need in ("reset", "nmi"):
         if need not in entries:
-            raise BuildError(f"the {need} handler was not found")
+            vec = 0xFFFA if need == "nmi" else 0xFFFC
+            off = an.nes.mapper.prg_offset(vec)
+            addr = cart.prg[off] | (cart.prg[off + 1] << 8)
+            seen = an.trace.get("interrupts", {}).get(need, [])
+            raise BuildError(
+                f"the {need} handler was not found: the vector at ${vec:04X} (bank "
+                f"b{off // an.U}) points to ${addr:04X}, which "
+                f"{'is' if 0x8000 <= addr and an.win_of(addr) in an.switched else 'is not'} "
+                f"in a switched bank window; the traces saw the {need} start at "
+                f"{', '.join(seen) or 'no address'}; decoded there: "
+                f"{', '.join(r for r in sorted({l[0] for l in an.instrs if l[1] == addr})) or 'nothing'}")
     kw = dict(top=top, test=test, autoplay=autoplay, split_delay=split_delay,
               max_skip=max_skip, hstep=hstep, region=region, wram=uses_wram(an),
               layout={"U": an.U, "fixed_start": an.fixed_start, "fixed_off": an.fixed_off,
