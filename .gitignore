@@ -27,3 +27,4 @@ builds/
 *.ROM
 traces/
 .nes2st-ui.json
+tash
