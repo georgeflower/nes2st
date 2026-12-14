@@ -80,6 +80,7 @@ class Translator:
         self.lines = []
         self.stored = 0
         self.warnings = []
+        self._entry_warned = set()
         self.stubs = {}      # label -> 6502 address, for targets with no code
         self.a0_lea = None   # the lea a0 holds from the instruction before, if any
         self.n_local = 0
@@ -1562,6 +1563,19 @@ class Translator:
             off = an.nes.mapper.prg_offset(vec)
             addr = an.cart.prg[off] | (an.cart.prg[off + 1] << 8)
             loc = an.resolve((f"b{off // an.U}", vec), addr)
+            if loc not in an.instrs:
+                # The handler is in a switched window (Tetris: NMI at $8005
+                # with $8000 switched): take the bank the traces saw it in.
+                seen = sorted({parse_loc(s) for s in
+                               an.trace.get("interrupts", {}).get(name, [])
+                               if parse_loc(s)[1] == addr})
+                seen = [l for l in seen if l in an.instrs]
+                if len(seen) > 1 and name not in self._entry_warned:
+                    self._entry_warned.add(name)
+                    self.warnings.append(
+                        f"the {name} handler at ${addr:04X} ran in more than one bank "
+                        f"({', '.join(fmt_loc(l) for l in seen)}); using {fmt_loc(seen[0])}")
+                loc = seen[0] if seen else None
             if loc in an.instrs:
                 out[name] = loc_label(loc)   # may be left to the interpreter (omit)
         return out

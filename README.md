@@ -209,6 +209,12 @@ and RTS used as a jump go through a dispatch table. Return addresses live on
 the 68000 stack, except for JSRs whose return address the callee reads (jump
 tables after a JSR); those push it on the NES stack as the 6502 does.
 
+Interrupt handlers come from the vectors at $FFFA-$FFFF. When a vector
+points into a switched bank window (Tetris: the NMI at $8005, with
+$8000-$BFFF switched), the bank is taken from where the traces saw the
+handler run; if it ran in more than one bank, the first is used and the
+report says so.
+
 Stack tricks it knows (all found in Faxanadu, all worked out from the code
 and the traces, nothing per game):
 

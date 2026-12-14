@@ -383,7 +383,40 @@ def fill_rom():
     return ines([bytes(code)], mapper=0)
 
 
+def nmi_in_switched_bank_rom():
+    """Tetris: MMC1 with 2 x 16 KB, the NMI vector points into $8000-$BFFF
+    (the switched window), where bank 0 sits from power-on."""
+    lo = Asm(0x8000)
+    lo.label("pad"); lo.byte(0, 0, 0, 0, 0)
+    lo.label("nmi"); lo.op("INC", "zp", 0x11); lo.op("LDA", "zp", 0x11)
+    lo.op("STA", "zp", 0x12); lo.op("RTI")
+    low = bytearray(lo.assemble()); low += bytes(0x4000 - len(low))
+    a = Asm(0xC000)
+    L, op = a.label, a.op
+    L("reset")
+    op("SEI"); op("LDX", "imm", 0xFF); op("TXS")
+    L("vw"); op("BIT", "abs", 0x2002); op("BPL", "rel", "vw")
+    op("LDA", "imm", 0x80); op("STA", "abs", 0x2000)
+    L("idle"); op("JMP", "abs", "idle")
+    code = bytearray(a.assemble())
+    code += bytes(0x4000 - len(code))
+    n, r = 0x8005, a.labels["reset"]
+    code[0x3FFA:0x4000] = bytes((n & 0xFF, n >> 8, r & 0xFF, r >> 8, n & 0xFF, n >> 8))
+    return ines([bytes(low), bytes(code)], mapper=1)
+
+
 class TranslatorTest(unittest.TestCase):
+    def test_nmi_handler_in_switched_bank(self):
+        rom = nmi_in_switched_bank_rom()
+        tr = trace_of(rom, 10)
+        built = build(rom, tr)
+        self.assertEqual(built[1].entry_labels().get("nmi"), "b0_8005")
+        res = run(rom, tr, 6, lambda f: 0, built=built)
+        self.assertIsNone(res.error)
+        self.assertTrue(res.ok, "\n".join(res.lines))
+        from tools.st.build import build_program
+        build_program(rom, tr)          # used to stop: "the nmi handler was not found"
+
     def test_vram_fill_idiom(self):
         rom = fill_rom()
         tr = trace_of(rom, 10)

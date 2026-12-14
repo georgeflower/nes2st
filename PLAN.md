@@ -641,6 +641,10 @@ position redraws every line. `--hscroll-step 8` or `16` is the way out
 for now (Super Mario Bros. 9 -> 22 frames a second at 8); reusing the
 lines shifted by whole bytes is the next step.
 
+Fixed (Dec 2026): Tetris stopped with "the nmi handler was not found":
+its NMI vector points into the switched window ($8005). The handler's
+bank now comes from the traces' interrupt list.
+
 ## 5. Hooks: where the ST-native work lives
 
 ```
