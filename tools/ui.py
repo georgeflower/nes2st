@@ -381,7 +381,7 @@ def pick_traces(rom, info, region, st_rom):
 
 BUILD_DEFAULTS = {
     "out_dir": "", "prefix": "", "disk": "", "prg_name": "", "top": 24,
-    "max_skip": 1, "hscroll_step": 1, "split_delay": 2, "mem_limit": 400, "big_limit": 900,
+    "max_skip": 1, "hscroll_step": 8, "split_delay": 2, "mem_limit": 400, "big_limit": 900,
     "check": 0, "check_input": "", "source": True, "autoplay": "",
 }
 
@@ -399,6 +399,10 @@ def build_settings(rom, region, b):
         if b["out_dir"] == "builds":
             b["out_dir"] = ""       # (the old default: now builds/GAME)
         b["ver"] = 3
+    if b.get("ver", 1) < 4:
+        if b["hscroll_step"] == 1:
+            b["hscroll_step"] = 8   # (the old default: now 8)
+        b["ver"] = 4
     b["region"] = region
     while True:
         prg = prg_name(rom, b["prg_name"] or None)
@@ -419,7 +423,7 @@ def build_settings(rom, region, b):
             ("region", f"Region:            {b['region']}  (pal: 50 Hz screen, ntsc: 60 Hz)"),
             ("top", f"First NES line:    {b['top']}  (the ST shows 200 of the 240)"),
             ("max_skip", f"Skip drawing:      up to {b['max_skip']} frame(s) in a row when behind"),
-            ("hscroll_step", f"Sideways scroll:   {b['hscroll_step']} px steps (1 exact, 8/16 faster)"),
+            ("hscroll_step", f"Sideways scroll:   {b['hscroll_step']} px steps (8 default, 16 fastest, 1 exact and slow)"),
             ("split_delay", f"Split delay:       {b['split_delay']} lines after sprite 0"),
             ("mem_limit", f"512 KB ST limit:   {b['mem_limit']} KB  (above it, banks are packed)"),
             ("big_limit", f"1 MB ST limit:     {b['big_limit']} KB  (0: never go to 1 MB)"),
@@ -459,8 +463,9 @@ def build_settings(rom, region, b):
                                     b["max_skip"], 0, 8)
         elif k == "hscroll_step":
             b["hscroll_step"] = int(choose("Sideways scroll step", [
-                ("1", "1 pixel: exact"), ("8", "8 pixels: faster"),
-                ("16", "16 pixels: fastest, moves in steps")], str(b["hscroll_step"])))
+                ("8", "8 pixels: fast (default), exact again when it stops"),
+                ("16", "16 pixels: fastest, moves in big steps"),
+                ("1", "1 pixel: exact, slow (every line drawn again each frame)")], str(b["hscroll_step"])))
         elif k == "split_delay":
             b["split_delay"] = ask_int("Lines from sprite 0 to the split", b["split_delay"], 0, 64)
         elif k == "mem_limit":

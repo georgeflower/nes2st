@@ -36,7 +36,9 @@ SPRITES = [(40, 5, 0x00, 60), (80, 5, 0x41, 100), (20, 6, 0x82, 56), (150, 6, 0x
 
 
 def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False, sideways=False,
-                cycle=False):
+                cycle=False, sky=False):
+    """sky: rows 3-10 empty (tile 0), the odd ones with a tile every 8
+    columns, as Super Mario Bros.' sky."""
     a = Asm(0xC000)
     L, op = a.label, a.op
     L("reset")
@@ -59,7 +61,16 @@ def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False, 
     op("LDA", "imm", 0); op("STA", "zp", 0x10)            # row
     L("row"); op("LDX", "imm", 0)
     L("col"); op("TXA"); op("CLC"); op("ADC", "zp", 0x10); op("AND", "imm", 3)
-    op("CLC"); op("ADC", "imm", 1); op("STA", "abs", 0x2007)
+    op("CLC"); op("ADC", "imm", 1)
+    if sky:
+        op("STA", "zp", 0x12)
+        op("LDA", "zp", 0x10); op("CMP", "imm", 3); op("BCC", "rel", "put")
+        op("CMP", "imm", 11); op("BCS", "rel", "put")
+        op("AND", "imm", 1); op("BEQ", "rel", "zero")
+        op("TXA"); op("AND", "imm", 7); op("BEQ", "rel", "put")
+        L("zero"); op("LDA", "imm", 0); op("STA", "zp", 0x12)
+        L("put"); op("LDA", "zp", 0x12)
+    op("STA", "abs", 0x2007)
     op("INX"); op("CPX", "imm", 32); op("BNE", "rel", "col")
     op("INC", "zp", 0x10); op("LDA", "zp", 0x10); op("CMP", "imm", 30); op("BNE", "rel", "row")
     op("LDX", "imm", 64)
@@ -119,7 +130,16 @@ def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False, 
             op("LDA", "zp", 0x11); op("STA", "abs", 0x2007)
         op("INC", "abs", 0x0207); op("INC", "abs", 0x0207); op("INC", "abs", 0x0207)
         op("INC", "abs", 0x0208); op("INC", "abs", 0x0208)
-        if sideways:    # 16 pixels every 4th frame, only sideways
+        if sideways in ("byte", "byte_back"):  # 8 pixels every 2nd frame
+            op("LDA", "zp", 0x11); op("AND", "imm", 0xFE); op("ASL", "acc"); op("ASL", "acc")
+            if sideways == "byte_back":
+                op("EOR", "imm", 0xF8)
+            op("STA", "zp", 0x15)
+        elif sideways == "byte3":           # 24 pixels every 4th frame
+            op("LDA", "zp", 0x11); op("AND", "imm", 0xFC); op("STA", "zp", 0x14)
+            op("ASL", "acc"); op("CLC"); op("ADC", "zp", 0x14); op("ASL", "acc")
+            op("STA", "zp", 0x15)
+        elif sideways:  # 16 pixels every 4th frame, only sideways
             op("LDA", "zp", 0x11); op("LSR", "acc"); op("LSR", "acc")
             for _ in range(4):
                 op("ASL", "acc")
@@ -208,8 +228,10 @@ class StTest(unittest.TestCase):
     def test_picture_split_from_top(self):
         self.check_picture(5, 9, top=0, split_x=40)
 
-    def check_moving(self, split_x=None, frames=40, tall=False, sideways=False, cycle=False):
-        rom = picture_rom(0, 5, split_x, moving=True, tall=tall, sideways=sideways, cycle=cycle)
+    def check_moving(self, split_x=None, frames=40, tall=False, sideways=False, cycle=False,
+                     sky=False):
+        rom = picture_rom(0, 5, split_x, moving=True, tall=tall, sideways=sideways, cycle=cycle,
+                          sky=sky)
         top = 24
         prog = build_program(rom, trace_of(rom, 10), top=top, test=True)
         h = StHarness(prog)
@@ -235,7 +257,9 @@ class StTest(unittest.TestCase):
                         h.save_png(path)
                         self.fail(f"frame {k} (count {c}): x={x} y={y} ${got[y * 320 + x]:03X} "
                                   f"not ${want:03X} (picture in {path})")
-        if sideways:    # the lines were really moved by words, not redrawn
+        if sideways in ("byte", "byte_back", "byte3"):   # moved by bytes, not redrawn
+            self.assertNotEqual(h.peek("rg_bym", 1), b"\0")
+        elif sideways:  # the lines were really moved by words, not redrawn
             self.assertNotEqual(h.peek("rg_keep", 2), b"\0\0")
 
     def test_moving_picture(self):
@@ -261,6 +285,19 @@ class StTest(unittest.TestCase):
 
     def test_moving_sideways_back(self):
         self.check_moving(frames=80, sideways="back")
+
+    def test_moving_sideways_bytes(self):
+        """8-pixel steps (the usual --hscroll-step 8 case): lines moved by
+        bytes with movep, empty lines not moved."""
+        for kind in ("byte", "byte_back", "byte3"):
+            for sky in (False, True):
+                with self.subTest(kind=kind, sky=sky):
+                    self.check_moving(frames=70, sideways=kind, sky=sky)
+
+    def test_moving_sideways_sky(self):
+        """Words and vertical moves over empty lines (lblank)."""
+        self.check_moving(frames=80, sideways=True, sky=True)
+        self.check_moving(frames=40, sky=True)
 
     def test_moving_sideways_split(self):
         self.check_moving(split_x=30, frames=80, sideways=True)

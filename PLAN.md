@@ -652,6 +652,29 @@ they change (`chr4_lo`, `chr4_hi`). Tetris runs at 60 frames a second in
 play. Test: `Mmc1ChrTest` (4 KB mode, a switch, then 8 KB mode).
 `inputs/tetris.txt` gets it from the title into a game.
 
+Scrolling sideways, lessons from a Super Mario Bros. session (Dec 2026).
+All generic:
+- region_h moves lines by whole tiles: words for even tiles, bytes with
+  movep for odd ones (rg_bym), so 8-pixel steps no longer redraw every
+  line. `--hscroll-step` now defaults to 8 (CLI and menus; saved menu
+  settings of 1 become 8).
+- lblank: per line, 0 not known, 1 all colour 0, 2-32 not empty (looked
+  at again after that many moves). Empty lines are not moved, and not
+  marked for copying to the screens unless a new column puts something on
+  them. A line drawn by bg_region, a vertical move, or forget_keys makes
+  it not known again. (movep sets no flags: a tst.l after it.)
+- Pacing: a late frame no longer waits for the next VBL; the frames after
+  it catch up (MAX_LAG 3 VBLs). Skipping: a frame is late when it is
+  over its own due time, not only when it took 2 VBLs.
+- Tests: 8-pixel steps both ways and 24-pixel steps, with and without a
+  "sky" (empty rows, rows with a tile every 8 columns); words over a sky.
+Super Mario Bros. 1-1 while scrolling (Hatari): 22.4 -> 41.2 frames a
+second at step 8 (9 exact before).
+Not done from that session: copies of the background for smooth 2- and
+4-pixel steps (32 KB each, each at its own fine x), and keeping the
+background as a ring so a scroll moves no lines at all (needs the sprite
+restore to read through a per-line offset).
+
 ## 5. Hooks: where the ST-native work lives
 
 ```

@@ -71,7 +71,7 @@ def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, ch
            ("ntram", 0x800, 4), ("oam", 256, 4), ("nes_pal", 32, 4), ("linebuf", 34 * 4, 4),
            ("tiles", 34 * 6, 4), ("keys", 128, 4), ("pend_pal", 32, 4), ("old_pal", 32, 4),
            ("spr_sel", 48, 4), ("nt_map", 8, 4), ("cur_par", 20, 4), ("last_par", 20, 4),
-           ("rowdirty", 256, 4), ("linecopy", 400, 4), ("sp_lists", 3 * SPRITE_LIST, 4),
+           ("rowdirty", 256, 4), ("linecopy", 400, 4), ("lblank", 200, 4), ("sp_lists", 3 * SPRITE_LIST, 4),
            ("plist0", 4, 4), ("plist1", 4, 4), ("clist", 4, 4), ("sp_pvar", 4, 4),
            ("sp_plist", 4, 4), ("sp_ent", 4, 4), ("cursig", 52, 4), ("sig0", 52, 4),
            ("sig1", 52, 4), ("sp_marked", 4, 4), ("sp_hash", 256, 4), ("chr_gen", 2, 2), ("sp_global", 1, 1), ("sc_ok", 1, 1), ("old_sync", 1, 1),
@@ -81,7 +81,7 @@ def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, ch
            ("env_decay", 4, 2), ("apu_per", 4, 2), ("sw_div", 2, 2), ("sw_rel", 2, 2),
            ("ym_shadow", 12, 2), ("full_a", 1, 1), ("full_b", 1, 1), ("par_both", 1, 1),
            ("old_par", 20, 4), ("rg_delta", 2, 2), ("rg_s0", 2, 2), ("rg_s1", 2, 2),
-           ("rg_keep", 2, 2), ("rg_ncol", 2, 2), ("rg_col0", 2, 2), ("hs_v", 2, 2),
+           ("rg_keep", 2, 2), ("rg_bym", 1, 1), ("rg_ncol", 2, 2), ("rg_col0", 2, 2), ("hs_v", 2, 2),
            ("hs_y", 2, 2), ("hx_a", 2, 2), ("hx_b", 2, 2), ("apu_en", 1, 1), ("tri_lin", 1, 1), ("tri_rel", 1, 1), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
            ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1), ("rg_built", 1, 1), ("keys_ok", 1, 1), ("rg_cmask", 4, 4), ("rg_lmask", 4, 4), ("rg_khi", 4, 4), ("lkey", 800, 4),
            ("fatal_txt", 16, 2), ("last_interp", 2, 2), ("ap_ptr", 4, 4), ("fs_done", 1, 1)]
@@ -2099,13 +2099,27 @@ test_frame:
     move.l  tick,last_tick
     rts"""
         else:
-            wait = """wait_tick:
+            wait = """; wait_tick: wait until the next frame is due (last_tick: when the frame
+; just run was due, one VBL a frame). A frame that comes late does not wait:
+; the frames after it run at once until they are on time again, so time lost
+; on a slow frame is made up. More than MAX_LAG VBLs behind: that is let go.
+wait_tick:
+    move.l  last_tick,d0
+    addq.l  #1,d0               ; when this frame is due
+    move.l  tick,d1
+    sub.l   d0,d1
+    bmi.s   .wt                 ; early: wait for it
+    cmpi.l  #MAX_LAG,d1
+    bls.s   .ok
+    move.l  tick,d0             ; far behind: start again from now
+.ok:
+    move.l  d0,last_tick
+    rts
 .wt:
     tst.b   quit
     bne.w   exit
-    move.l  tick,d0
-    cmp.l   last_tick,d0
-    beq.s   .wt
+    cmp.l   tick,d0
+    bhi.s   .wt
     move.l  d0,last_tick
     rts"""
         return f"""
@@ -2118,12 +2132,17 @@ test_frame:
 ; handler if it is on. All registers kept.
 frame_pass:
     movem.l d0-d7/a0-a6,-(sp)
-    move.l  tick,d0             ; behind (2 VBLs or more since the last frame)?
+    move.l  tick,d0             ; behind (the frame just run is over its time)?
     move.l  d0,d1
     sub.l   frame_t0,d0
     move.l  d1,frame_t0
     cmpi.l  #2,d0
+    bcc.s   .late
+    move.l  d1,d0
+    sub.l   last_tick,d0
+    cmpi.l  #1,d0
     bcs.s   .draw
+.late:
     move.b  skipped,d0
     cmpi.b  #MAX_SKIP,d0
     bcc.s   .draw
@@ -2233,6 +2252,7 @@ hquant:
 ; ---------------------------------------------------------------------------
 TOP     equ {top}
 MAX_SKIP equ {self.max_skip}
+MAX_LAG equ 3
 SC_N    equ {self.sc_n}
 PAR_LONGS equ 5
 SPE     equ 28
@@ -2460,6 +2480,7 @@ region:
     bcc.w   bg_region           ; moved further than the part is high
     move.w  d2,rg_delta
     movem.w d5-d6,rg_s0
+    bsr.w   forget_blank        ; (lblank does not move with the lines)
     ; move the lines
     sub.w   d1,d7
     subq.w  #1,d7               ; lines to move - 1
@@ -2555,9 +2576,10 @@ region:
     bra.w   bg_region
 
 ; region_h: the part moved sideways (d4 = new v, d3 = old v). When it moved
-; a whole number of 16-pixel steps with no fine x, and not up or down, the
-; lines are moved by whole bit-plane words and only the new tile columns
-; are drawn.
+; a whole number of tiles with no fine x, and not up or down, the lines are
+; moved (by bit-plane words for 16-pixel steps, by bytes with movep for
+; odd tiles) and only the new tile columns are drawn. Lines known to be all
+; colour 0 (lblank = 1) are not moved at all.
 region_h:
     move.w  d4,d1
     eor.w   d3,d1
@@ -2579,37 +2601,40 @@ region_h:
     bge.s   .h2
     addi.w  #512,d1
 .h2:
-    moveq   #15,d0
+    moveq   #7,d0
     and.w   d1,d0
-    bne.w   bg_region           ; not whole words
-    asr.w   #4,d1               ; words (16 pixels)
+    bne.w   bg_region           ; not whole tiles
+    asr.w   #3,d1               ; tiles moved (to the right: positive)
     beq.w   bg_region
     move.w  d1,d0
     bpl.s   .h3
     neg.w   d0
 .h3:
-    cmpi.w  #16,d0
+    cmpi.w  #32,d0
     bcc.w   bg_region
-    move.w  d1,rg_delta
-    ; new tile columns and the bytes to move
+    move.w  d0,rg_ncol          ; new tile columns
+    moveq   #0,d6
+    tst.w   d1
+    bmi.s   .h5
+    moveq   #32,d6
+    sub.w   d0,d6
+.h5:
+    move.w  d6,rg_col0          ; the first of them
+    sf      rg_bym
+    btst    #0,d1
+    beq.s   .hw
+    st      rg_bym              ; odd tiles: moved by bytes
+    move.w  d1,rg_delta         ; (in tiles)
+    bra.s   .hv
+.hw:
+    asr.w   #1,d1
+    move.w  d1,rg_delta         ; (in words)
+    lsr.w   #1,d0
     moveq   #16,d6
     sub.w   d0,d6
     lsl.w   #3,d6               ; bytes kept on each line
     move.w  d6,rg_keep
-    add.w   d0,d0               ; tile columns new
-    move.w  d0,rg_ncol
-    moveq   #32,d6
-    tst.w   d1
-    bpl.s   .h4
-    moveq   #0,d6
-    add.w   d0,d6
-.h4:
-    sub.w   d0,d6
-    tst.w   d1
-    bpl.s   .h5
-    moveq   #0,d6
-.h5:
-    move.w  d6,rg_col0          ; first new column
+.hv:
     ; the visible lines of the part
     move.w  rg_y,d5
     cmpi.w  #TOP,d5
@@ -2640,13 +2665,67 @@ region_h:
     cmp.w   rg_s1,d1
     bcc.w   .done
     subi.w  #TOP,d1
-    lea     linecopy,a0
-    st      0(a0,d1.w)
-    lea     200(a0),a0
-    st      0(a0,d1.w)
+    lea     lblank,a0
+    adda.w  d1,a0
     mulu    #160,d1
     lea     bgbuf+16,a2
     adda.l  d1,a2
+    move.b  (a0),d0             ; all colour 0: moving changes nothing
+    beq.w   .unk
+    subq.b  #1,d0
+    beq.w   .moved
+    cmpi.b  #1,d0               ; known not empty: look again now and then
+    bne.s   .kn
+    moveq   #0,d0
+.kn:
+    move.b  d0,(a0)
+    bra.w   .mv
+.unk:
+    movea.l a2,a1               ; not known: look
+    move.l  (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    or.l    (a1)+,d0
+    beq.s   .emp
+    move.b  #32,(a0)
+    bra.w   .mv
+.emp:
+    move.b  #1,(a0)
+    bra.w   .moved
+.mv:
+    lea     linecopy-lblank(a0),a1  ; the line changes: copy it to both screens
+    st      (a1)
+    st      200(a1)
+    tst.b   rg_bym
+    bne.w   .bytes
     ; move the line's words
     move.w  rg_delta,d0
     cmpi.w  #1,d0
@@ -2664,7 +2743,7 @@ region_h:
 .fw:
     move.l  (a1)+,(a0)+
     dbra    d7,.fw
-    bra.s   .moved
+    bra.w   .moved
 .right:
     neg.w   d0
     lsl.w   #3,d0
@@ -2674,7 +2753,7 @@ region_h:
 .bw:
     move.l  -(a1),-(a0)
     dbra    d7,.bw
-    bra.s   .moved
+    bra.w   .moved
 .left1:                         ; one word, the usual step: 3 x 40 bytes
     movem.l 8(a2),d0-d7/a3-a4
     movem.l d0-d7/a3-a4,(a2)
@@ -2682,7 +2761,7 @@ region_h:
     movem.l d0-d7/a3-a4,40(a2)
     movem.l 88(a2),d0-d7/a3-a4
     movem.l d0-d7/a3-a4,80(a2)
-    bra.s   .moved
+    bra.w   .moved
 .right1:
     movem.l 80(a2),d0-d7/a3-a4
     movem.l d0-d7/a3-a4,88(a2)
@@ -2690,6 +2769,54 @@ region_h:
     movem.l d0-d7/a3-a4,48(a2)
     movem.l (a2),d0-d7/a3-a4
     movem.l d0-d7/a3-a4,8(a2)
+    bra.w   .moved
+.bytes:                         ; odd tiles: whole bytes, all 4 planes at once
+    move.w  rg_delta,d0
+    bmi.s   .bright
+    move.w  d0,d1               ; left: column c from column c + t
+    lsr.w   #1,d1
+    lsl.w   #3,d1
+    lea     1(a2,d1.w),a1       ; column t (odd)
+    movea.l a2,a0               ; column 0
+    moveq   #32,d7
+    sub.w   d0,d7
+    lsr.w   #1,d7               ; pairs (and one more)
+    bra.s   .bl1
+.bl:
+    movep.l 0(a1),d1
+    movep.l d1,0(a0)
+    movep.l 7(a1),d1
+    movep.l d1,1(a0)
+    addq.l  #8,a0
+    addq.l  #8,a1
+.bl1:
+    dbra    d7,.bl
+    movep.l 0(a1),d1
+    movep.l d1,0(a0)
+    bra.w   .moved
+.bright:
+    neg.w   d0                  ; right: column c from column c - t
+    moveq   #31,d1
+    sub.w   d0,d1
+    lsr.w   #1,d1
+    lsl.w   #3,d1
+    lea     0(a2,d1.w),a1       ; column 31 - t (even)
+    lea     121(a2),a0          ; column 31
+    moveq   #32,d7
+    sub.w   d0,d7
+    lsr.w   #1,d7
+    bra.s   .br1
+.br:
+    movep.l 0(a1),d1
+    movep.l d1,0(a0)
+    movep.l -7(a1),d1
+    movep.l d1,-1(a0)
+    subq.l  #8,a0
+    subq.l  #8,a1
+.br1:
+    dbra    d7,.br
+    movep.l 0(a1),d1
+    movep.l d1,0(a0)
 .moved:
     move.w  hs_v,d4
     move.w  d4,d0
@@ -2721,6 +2848,36 @@ region_h:
     move.w  rg_ncol,d7
     subq.w  #1,d7
     bsr.w   line_cols
+    move.w  hs_y,d1             ; an empty line: still empty with the new columns?
+    subi.w  #TOP,d1
+    lea     lblank,a0
+    adda.w  d1,a0
+    cmpi.b  #1,(a0)
+    bne.s   .nc
+    move.w  rg_col0,d1
+    move.w  rg_ncol,d2
+    subq.w  #1,d2
+.ck:
+    move.w  d1,d0
+    lsr.w   #1,d0
+    lsl.w   #3,d0
+    btst    #0,d1
+    beq.s   .ce
+    addq.w  #1,d0
+.ce:
+    lea     0(a2,d0.w),a1
+    movep.l 0(a1),d0            ; (movep sets no flags)
+    tst.l   d0
+    bne.s   .cz
+    addq.w  #1,d1
+    dbra    d2,.ck
+    bra.s   .nc
+.cz:
+    sf      (a0)                ; not any more
+    lea     linecopy-lblank(a0),a1
+    st      (a1)
+    st      200(a1)
+.nc:
     move.w  hs_v,d4
     bsr.w   inc_y
     move.w  d4,hs_v
@@ -2818,6 +2975,60 @@ forget_keys:
 .f:
     move.l  d0,(a0)+
     dbra    d1,.f
+forget_blank:                   ; no line known to be empty (lblank; no registers)
+    move.l  a0,-(sp)
+    lea     lblank+200,a0
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    clr.l   -(a0)
+    movea.l (sp)+,a0
     rts
 
 ; row_khi: d4 = v -> rg_khi, the high word of the keys of its tile row's
@@ -2857,7 +3068,7 @@ row_khi:
 
 ; clear_bg: the NES part of the background picture to colour 0
 clear_bg:
-    bsr.s   forget_keys
+    bsr.w   forget_keys
     lea     bgbuf+16,a0
     move.w  #199,d1
     moveq   #0,d0
@@ -3343,6 +3554,8 @@ bg_region:
     bsr.w   build_tiles
     move.w  (sp)+,d1
 .bt:
+    lea     lblank,a0
+    sf      0(a0,d1.w)
     lea     linecopy,a0
     st      0(a0,d1.w)
     lea     200(a0),a0

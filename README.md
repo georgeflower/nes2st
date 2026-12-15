@@ -502,16 +502,21 @@ Options worth knowing:
   split shows. The runtime cannot time the game's code after the sprite 0
   hit, so this is set per game. Zelda: 18 (its status bar during vertical
   scrolling); the default is 2.
-- `--max-skip N`: when the ST falls behind (two VBLs or more for a frame),
-  the next frame runs without being drawn, up to N in a row (default 1, 0
-  turns it off). The game keeps closer to its real speed; the picture
-  changes less often.
-- `--hscroll-step 16`: while a part of the picture moves sideways, its
-  scroll is rounded down to 16 pixels, so the picture moves in steps of
-  one bit-plane word and almost nothing has to be drawn (above). The
-  exact scroll comes back as soon as it stops. Zelda: 16 (its screen
-  scroll went from 6-7 to about 30 frames a second); default 1: exact.
-  8 is allowed too but gains little.
+- `--max-skip N`: when the ST falls behind (a frame took more than its
+  VBL), the next frame runs without being drawn, up to N in a row (default
+  1, 0 turns it off). The game keeps closer to its real speed; the picture
+  changes less often. A late frame does not wait for the next VBL: the
+  frames after it run at once until the game is on time again (up to 3
+  VBLs behind; further than that is let go).
+- `--hscroll-step PIXELS`: while a part of the picture moves sideways, its
+  scroll is rounded down to this many pixels; the exact scroll comes back
+  as soon as it stops. 8 (the default): the lines are moved by bytes
+  (movep, all four planes at once) and only the new column is drawn. 16:
+  moved by bit-plane words, fastest, but in big steps (Zelda: 16, its
+  screen scroll went from 6-7 to about 30 frames a second). 1: exact, but
+  every line is drawn again each frame. Lines that are all colour 0 (a
+  sky) are not moved and not copied to the screen again. Super Mario
+  Bros. 1-1 while it scrolls, in Hatari: 9 frames a second at 1, 41 at 8.
 - `--no-idioms`: translate the common patterns (VRAM fill loops, see
   Translator) instruction by instruction, as before. For comparing speed
   or looking for a bug.
