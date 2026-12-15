@@ -345,8 +345,13 @@ class Assembler:
             size = size or 2
             typ = {"as": 0, "ls": 1, "rox": 2, "ro": 3}[mn[:-1]]
             left = 1 if mn.endswith("l") else 0
-            if len(o) == 1:
-                raise AsmError("memory shifts not supported")
+            if len(o) == 1:     # memory: one bit, words only
+                if size != 2:
+                    raise AsmError(f"{mn}: memory shifts are word size only")
+                m, r, x = self.ea(o[0], 2, pass_no)
+                if m in (0, 1) or (m == 7 and r == 4):
+                    raise AsmError(f"{mn}: a memory shift needs a memory address")
+                return self.w(0xE0C0 | (typ << 9) | (left << 8) | (m << 3) | r) + x
             if o[0].mode == "imm":
                 n = self.value(o[0].expr, pass_no)
                 if pass_no == 2 and not 1 <= n <= 8:

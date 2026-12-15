@@ -135,10 +135,28 @@ def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False, 
             if sideways == "byte_back":
                 op("EOR", "imm", 0xF8)
             op("STA", "zp", 0x15)
-        elif sideways in ("px4", "px2"):     # 4 (2) pixels every frame
-            op("LDA", "zp", 0x11); op("ASL", "acc")
+        elif sideways in ("px4", "px2", "px1"):     # 4 (2, 1) pixels every frame
+            op("LDA", "zp", 0x11)
+            if sideways != "px1":
+                op("ASL", "acc")
             if sideways == "px4":
                 op("ASL", "acc")
+            op("STA", "zp", 0x15)
+        elif sideways in ("stopgo", "stopback"):
+            # 3 pixels a frame for 7 frames, then 9 frames still (21 a
+            # cycle, so it stops between steps; the picture is drawn
+            # exactly once the scroll has stood still)
+            op("LDA", "zp", 0x11); op("AND", "imm", 0x0F); op("CMP", "imm", 7)
+            op("BCC", "rel", "sg1"); op("LDA", "imm", 7)
+            L("sg1"); op("STA", "zp", 0x14); op("ASL", "acc"); op("CLC"); op("ADC", "zp", 0x14)
+            op("STA", "zp", 0x14)
+            op("LDA", "zp", 0x11); op("LSR", "acc"); op("LSR", "acc"); op("LSR", "acc")
+            op("LSR", "acc"); op("STA", "zp", 0x16); op("ASL", "acc"); op("ASL", "acc")
+            op("STA", "zp", 0x17); op("ASL", "acc"); op("ASL", "acc"); op("CLC")
+            op("ADC", "zp", 0x17); op("CLC"); op("ADC", "zp", 0x16)
+            op("CLC"); op("ADC", "zp", 0x14)
+            if sideways == "stopback":
+                op("EOR", "imm", 0xFF)
             op("STA", "zp", 0x15)
         elif sideways == "byte3":           # 24 pixels every 4th frame
             op("LDA", "zp", 0x11); op("AND", "imm", 0xFC); op("STA", "zp", 0x14)
@@ -246,6 +264,8 @@ class StTest(unittest.TestCase):
             c = h.peek("nes_ram", 1, 0x11)[0]
             if c < 2 or (hstep > 1 and c < 9):   # (the scroll is rounded until it has stood still)
                 continue
+            if hstep > 1 and sideways in ("stopgo", "stopback") and (c & 15) < 14:
+                continue    # rounded while it moves: exact from 6 frames after it stops
             while nes.bus.ram[0x11] != c:
                 nes.run_frame()
             st = FrameState(nes)
@@ -266,11 +286,15 @@ class StTest(unittest.TestCase):
             # images of the background: every move is by whole words
             self.assertNotEqual(h.peek("rg_keep", 2), b"\0\0")
             self.assertEqual(h.peek("rg_bym", 1), b"\0")
+        elif sideways in ("px4", "px2", "px1") and hstep == 1:   # exact: pixel shifts
+            self.assertNotEqual(h.peek("rg_pix", 1), b"\0")
         elif sideways in ("px4", "px2"):    # smooth steps: words, with fine x
             self.assertNotEqual(h.peek("rg_keep", 2), b"\0\0")
             self.assertEqual(h.peek("rg_bym", 1), b"\0")
         elif hstep == 1 and sideways in ("byte", "byte_back", "byte3"):   # moved by bytes
             self.assertNotEqual(h.peek("rg_bym", 1), b"\0")
+        elif sideways in ("stopgo", "stopback"):
+            pass
         elif sideways and hstep == 1:  # the lines were really moved by words, not redrawn
             self.assertNotEqual(h.peek("rg_keep", 2), b"\0\0")
 
@@ -347,6 +371,16 @@ class StTest(unittest.TestCase):
         self.assertIn("1 image(s)", notes[-1])
         self.assertGreater(big.info["memory"], mid.info["memory"])
         self.assertGreater(mid.info["memory"], one.info["memory"])
+
+    def test_moving_sideways_pixels(self):
+        """Fine x changes (exact scrolling, and the exact picture when a
+        rounded scroll stops): the lines are shifted by pixels (1-3 by bit
+        chains, more with masks) and only the edge word is drawn."""
+        for kind, step in (("px1", 1), ("px2", 1), ("px4", 1), ("stopgo", 8),
+                           ("stopback", 8), ("stopgo", 4), ("stopgo", 1)):
+            for sky in (False, True):
+                with self.subTest(kind=kind, step=step, sky=sky):
+                    self.check_moving(frames=70, sideways=kind, sky=sky, hstep=step)
 
     def test_moving_sideways_sky(self):
         """Words and vertical moves over empty lines (lblank)."""

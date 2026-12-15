@@ -693,8 +693,24 @@ bgcut would have to read through a per-line offset, and an even/odd ring
 needs about 100 KB; the copies get the moves down to one word a line.
 Tests: test_moving_sideways_images (8 steps, split, sky),
 test_moving_sideways_smooth (steps 4 and 2), test_images_give_way_to_memory.
-Not done: the exact picture at a stop is still drawn line by line
-(line_fx, about a tenth of the time in Mario when it keeps stopping).
+Pixel shifts (Dec 2026): a change of fine x no longer redraws the part.
+region now sends it to region_h (old fine x in rg_ofx), which works out the
+move in pixels with fine x, moves whole words first (as before) and then
+shifts each line by the pixels left over (`line_shift`, rg_pdel): 1-3
+pixels by chains of 1-bit memory shifts (lsl/roxl.w, about 1K cycles a
+pixel a line), more with masked long shifts of two bit planes at once
+(about 3.4K a line; line_fx was 5-6K plus the tiles). The edge words the
+picture moved away from come from line_fxr. This covers the exact picture
+when a rounded scroll stops, the move on from it, and every frame of
+`--hscroll-step 1`. bg_region with fine x used to draw whole lines for any
+changed tile (and the 33rd tile, the column games write just off the right
+edge, is on show then); it now draws only the words that show a changed
+tile (screen column n shows tiles n and n + 1). The assembler has memory
+shifts now (word, one bit). Super Mario Bros. 1-1 scrolling (Hatari):
+step 8 40.2 -> 47.2 fps, step 1 6.8 -> 24.8, step 4 18.0 -> 18.8 (its
+cost is the word move of every line every frame). Tests:
+test_moving_sideways_pixels (1, 2 and 4 pixels a frame at step 1;
+stop-and-go both ways at steps 8, 4 and 1).
 
 ## 5. Hooks: where the ST-native work lives
 

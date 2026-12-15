@@ -519,12 +519,15 @@ Options worth knowing:
   2: 8 copies, 256 KB (a 1 MB ST). If the copies do not fit `--mem-limit`
   the step goes up (2 -> 4 -> 8) and then to one copy, and the log says so.
   16: one copy, moved by words, fastest, big steps (Zelda: its screen
-  scroll went from 6-7 to about 30 frames a second). 1: exact, but every
-  line is drawn again each frame. Lines that are all colour 0 (a sky) are
-  not moved and not copied to the screen again. Super Mario Bros. 1-1
-  while it scrolls, in Hatari: 9 frames a second at 1, 40 at 8 (35 instead
-  of 28 on a picture with no empty lines), about 20 at 4 (every 4-pixel
-  step moves every line by a word: smoothness costs speed).
+  scroll went from 6-7 to about 30 frames a second). 1: exact. When the
+  fine scroll changes (every frame at 1, and when a rounded scroll stops
+  and becomes exact) the lines already drawn are shifted by pixels and only
+  the edge words are drawn from tiles. Lines that are all colour 0 (a sky)
+  are not moved and not copied to the screen again. Super Mario Bros. 1-1
+  while it scrolls, in Hatari: 47 frames a second at 8 (35 on a picture
+  with no empty lines), about 19 at 4 (every 4-pixel step moves every
+  line by a word: smoothness costs speed), 25 at 1 (exact; 7 before the
+  pixel shifts).
 - `--no-idioms`: translate the common patterns (VRAM fill loops, see
   Translator) instruction by instruction, as before. For comparing speed
   or looking for a bug.

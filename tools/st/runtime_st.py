@@ -81,7 +81,7 @@ def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, ch
            ("env_decay", 4, 2), ("apu_per", 4, 2), ("sw_div", 2, 2), ("sw_rel", 2, 2),
            ("ym_shadow", 12, 2), ("full_a", 1, 1), ("full_b", 1, 1), ("par_both", 1, 1),
            ("old_par", 20, 4), ("rg_delta", 2, 2), ("rg_s0", 2, 2), ("rg_s1", 2, 2),
-           ("rg_keep", 2, 2), ("rg_bym", 1, 1), ("cur_img", 1, 1), ("img_blank", 200 * copies, 4),
+           ("rg_keep", 2, 2), ("rg_bym", 1, 1), ("rg_ofx", 1, 1), ("rg_pix", 1, 1), ("rg_pdel", 2, 2), ("cur_img", 1, 1), ("img_blank", 200 * copies, 4),
            ("img_par", 20 * copies, 4), ("prev_par", 40, 4), ("pend_dirty", 256 * copies, 4), ("rg_ncol", 2, 2), ("rg_col0", 2, 2), ("hs_v", 2, 2),
            ("hs_y", 2, 2), ("hx_a", 4, 2), ("hx_b", 4, 2), ("apu_en", 1, 1), ("tri_lin", 1, 1), ("tri_rel", 1, 1), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
            ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1), ("rg_built", 1, 1), ("keys_ok", 1, 1), ("rg_cmask", 4, 4), ("rg_lmask", 4, 4), ("rg_khi", 4, 4), ("lkey", 800 * copies, 4),
@@ -2720,11 +2720,15 @@ region:
     beq.w   bg_region
     tst.b   par_both
     bne.w   bg_region
-    move.w  2(a0,d0.w),d1       ; same fine x and pattern table
-    cmp.w   2(a1,d0.w),d1
+    move.b  3(a0,d0.w),d1       ; same pattern table
+    cmp.b   3(a1,d0.w),d1
     bne.w   bg_region
+    move.b  2(a1,d0.w),rg_ofx   ; the old fine x
     move.w  0(a0,d0.w),d4
     move.w  0(a1,d0.w),d3
+    move.b  2(a0,d0.w),d1       ; fine x changed: sideways
+    cmp.b   2(a1,d0.w),d1
+    bne.w   region_h
     move.w  d4,d1               ; same horizontal scroll
     eor.w   d3,d1
     andi.w  #$041F,d1
@@ -2881,6 +2885,11 @@ region_h:
     move.w  d3,d5
     bsr.w   .hx
     sub.w   d5,d1               ; pixels moved to the right
+    moveq   #0,d0
+    move.b  rg_fx,d0
+    add.w   d0,d1
+    move.b  rg_ofx,d0
+    sub.w   d0,d1
     cmpi.w  #256,d1
     ble.s   .h1
     subi.w  #512,d1
@@ -2889,6 +2898,42 @@ region_h:
     bge.s   .h2
     addi.w  #512,d1
 .h2:
+    sf      rg_pix
+    move.b  rg_fx,d0
+    cmp.b   rg_ofx,d0
+    beq.s   .tiles
+    ; fine x changed: the lines are moved by whole words, then shifted by
+    ; the pixels left over (less than a word); the edge words the picture
+    ; moved away from are drawn again
+    st      rg_pix
+    sf      rg_bym
+    move.w  d1,d0
+    ext.l   d0
+    divs.w  #16,d0              ; words (towards 0), and the pixels left
+    move.w  d0,rg_delta         ; (in words)
+    swap    d0
+    move.w  d0,rg_pdel          ; (in pixels, not 0: the fine x differs)
+    swap    d0
+    tst.w   d0
+    bpl.s   .p0
+    neg.w   d0
+.p0:
+    moveq   #16,d6
+    sub.w   d0,d6
+    lsl.w   #3,d6
+    move.w  d6,rg_keep          ; bytes kept on each line by the word move
+    addq.w  #1,d0
+    add.w   d0,d0
+    move.w  d0,rg_ncol          ; the words that get new pixels, as tiles
+    moveq   #0,d6
+    tst.w   d1
+    bmi.s   .p1
+    moveq   #32,d6              ; to the right: new pixels in the last words
+    sub.w   d0,d6
+.p1:
+    move.w  d6,rg_col0
+    bra.w   .hv
+.tiles:
     moveq   #7,d0
     and.w   d1,d0
     bne.w   bg_region           ; not whole tiles
@@ -3015,6 +3060,11 @@ region_h:
     lea     linecopy-lblank(a0),a1  ; the line changes: copy it to both screens
     st      (a1)
     st      200(a1)
+    tst.b   rg_pix
+    beq.s   .npx
+    tst.w   rg_delta
+    beq.w   .wdone              ; less than a word: only the shift
+.npx:
     tst.b   rg_bym
     bne.w   .bytes
     ; move the line's words
@@ -3034,7 +3084,7 @@ region_h:
 .fw:
     move.l  (a1)+,(a0)+
     dbra    d7,.fw
-    bra.w   .moved
+    bra.w   .wdone
 .right:
     neg.w   d0
     lsl.w   #3,d0
@@ -3044,7 +3094,7 @@ region_h:
 .bw:
     move.l  -(a1),-(a0)
     dbra    d7,.bw
-    bra.w   .moved
+    bra.w   .wdone
 .left1:                         ; one word, the usual step: 3 x 40 bytes
     movem.l 8(a2),d0-d7/a3-a4
     movem.l d0-d7/a3-a4,(a2)
@@ -3052,7 +3102,7 @@ region_h:
     movem.l d0-d7/a3-a4,40(a2)
     movem.l 88(a2),d0-d7/a3-a4
     movem.l d0-d7/a3-a4,80(a2)
-    bra.w   .moved
+    bra.w   .wdone
 .right1:
     movem.l 80(a2),d0-d7/a3-a4
     movem.l d0-d7/a3-a4,88(a2)
@@ -3060,6 +3110,11 @@ region_h:
     movem.l d0-d7/a3-a4,48(a2)
     movem.l (a2),d0-d7/a3-a4
     movem.l d0-d7/a3-a4,8(a2)
+    bra.w   .wdone
+.wdone:
+    tst.b   rg_pix
+    beq.w   .moved
+    bsr.w   line_shift
     bra.w   .moved
 .bytes:                         ; odd tiles: whole bytes, all 4 planes at once
     move.w  rg_delta,d0
@@ -3794,20 +3849,24 @@ bg_region:
     lsr.w   #3,d2
     add.w   d0,d2
     move.l  0(a1,d2.w),d0
+    moveq   #0,d5
     tst.b   rg_fx
     beq.s   .fx0
     btst    d3,d0               ; fine x: 33 tiles, the last one too
-    bne.s   .all
+    sne     d5
 .fx0:
     neg.w   d3
     addi.w  #32,d3
     lsl.l   d3,d0               ; (by 32: nothing)
     or.l    d0,d1
-    beq.s   .mask
     tst.b   rg_fx
     beq.s   .mask
-.all:
-    moveq   #-1,d1              ; with fine x: all of it
+    move.l  d1,d0               ; fine x: screen column n shows tiles n and n + 1
+    lsr.l   #1,d0
+    or.l    d0,d1
+    tst.b   d5
+    beq.s   .mask
+    bset    #31,d1
 .mask:
     move.l  d1,rg_cmask
     bne.s   .known
@@ -3891,7 +3950,38 @@ bg_region:
     tst.l   d3
     bne.s   .cl
     bra.s   .next
-.fx:
+.fx:                            ; fine x: the words with changed columns
+    move.l  rg_lmask,d3
+    addq.l  #1,d3
+    beq.s   .fxall
+    move.l  rg_lmask,d3
+    moveq   #0,d6
+.fw:
+    moveq   #3,d0
+    and.l   d3,d0
+    beq.s   .fsk
+    move.w  d6,rg_col0          ; a run of words
+    moveq   #0,d7
+.frn:
+    addq.w  #2,d7
+    addq.w  #2,d6
+    lsr.l   #2,d3
+    moveq   #3,d0
+    and.l   d3,d0
+    bne.s   .frn
+    move.w  d7,rg_ncol
+    movem.l d3/d5-d6,-(sp)
+    bsr.w   line_fxr
+    movem.l (sp)+,d3/d5-d6
+    bra.s   .fck
+.fsk:
+    lsr.l   #2,d3
+    addq.w  #2,d6
+.fck:
+    tst.l   d3
+    bne.s   .fw
+    bra.s   .next
+.fxall:
     bsr.w   line_fx
 .next:
     move.w  rg_v,d4
@@ -4071,6 +4161,723 @@ line_fx:
     movep.l d2,1(a2)
     addq.l  #8,a2
     dbra    d5,.o
+    rts
+
+; line_shift: the line at a2 shifted by rg_pdel pixels (-15..15; positive:
+; the picture moves left, as when the scroll goes right). The edge word the
+; picture moved away from is left for the caller to draw. Up to 3 pixels a
+; chain of 1-bit memory shifts (about 1K cycles a pixel), else every long
+; (two bit planes) shifted with masks (about 3.4K). Keeps a2.
+line_shift:
+    move.w  rg_pdel,d6
+    bmi.w   .right
+    cmpi.w  #3,d6
+    bhi.w   .lm
+    subq.w  #1,d6
+.l1:
+    lsl.w   120(a2)
+    roxl.w  112(a2)
+    roxl.w  104(a2)
+    roxl.w  96(a2)
+    roxl.w  88(a2)
+    roxl.w  80(a2)
+    roxl.w  72(a2)
+    roxl.w  64(a2)
+    roxl.w  56(a2)
+    roxl.w  48(a2)
+    roxl.w  40(a2)
+    roxl.w  32(a2)
+    roxl.w  24(a2)
+    roxl.w  16(a2)
+    roxl.w  8(a2)
+    roxl.w  (a2)
+    lsl.w   122(a2)
+    roxl.w  114(a2)
+    roxl.w  106(a2)
+    roxl.w  98(a2)
+    roxl.w  90(a2)
+    roxl.w  82(a2)
+    roxl.w  74(a2)
+    roxl.w  66(a2)
+    roxl.w  58(a2)
+    roxl.w  50(a2)
+    roxl.w  42(a2)
+    roxl.w  34(a2)
+    roxl.w  26(a2)
+    roxl.w  18(a2)
+    roxl.w  10(a2)
+    roxl.w  2(a2)
+    lsl.w   124(a2)
+    roxl.w  116(a2)
+    roxl.w  108(a2)
+    roxl.w  100(a2)
+    roxl.w  92(a2)
+    roxl.w  84(a2)
+    roxl.w  76(a2)
+    roxl.w  68(a2)
+    roxl.w  60(a2)
+    roxl.w  52(a2)
+    roxl.w  44(a2)
+    roxl.w  36(a2)
+    roxl.w  28(a2)
+    roxl.w  20(a2)
+    roxl.w  12(a2)
+    roxl.w  4(a2)
+    lsl.w   126(a2)
+    roxl.w  118(a2)
+    roxl.w  110(a2)
+    roxl.w  102(a2)
+    roxl.w  94(a2)
+    roxl.w  86(a2)
+    roxl.w  78(a2)
+    roxl.w  70(a2)
+    roxl.w  62(a2)
+    roxl.w  54(a2)
+    roxl.w  46(a2)
+    roxl.w  38(a2)
+    roxl.w  30(a2)
+    roxl.w  22(a2)
+    roxl.w  14(a2)
+    roxl.w  6(a2)
+    dbra    d6,.l1
+    rts
+.lm:
+    moveq   #16,d7
+    sub.w   d6,d7
+    moveq   #-1,d3              ; d3: per word, the high 16 - n bits
+    lsl.w   d6,d3
+    move.w  d3,d0
+    swap    d3
+    move.w  d0,d3
+    move.l  d3,d4
+    not.l   d4                  ; d4: the low n bits
+    move.l  0(a2),d0
+    move.l  8(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,(a2)
+    move.l  16(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,8(a2)
+    move.l  24(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,16(a2)
+    move.l  32(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,24(a2)
+    move.l  40(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,32(a2)
+    move.l  48(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,40(a2)
+    move.l  56(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,48(a2)
+    move.l  64(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,56(a2)
+    move.l  72(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,64(a2)
+    move.l  80(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,72(a2)
+    move.l  88(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,80(a2)
+    move.l  96(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,88(a2)
+    move.l  104(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,96(a2)
+    move.l  112(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,104(a2)
+    move.l  120(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,112(a2)
+    move.l  4(a2),d0
+    move.l  12(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,4(a2)
+    move.l  20(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,12(a2)
+    move.l  28(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,20(a2)
+    move.l  36(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,28(a2)
+    move.l  44(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,36(a2)
+    move.l  52(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,44(a2)
+    move.l  60(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,52(a2)
+    move.l  68(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,60(a2)
+    move.l  76(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,68(a2)
+    move.l  84(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,76(a2)
+    move.l  92(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,84(a2)
+    move.l  100(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,92(a2)
+    move.l  108(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,100(a2)
+    move.l  116(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,108(a2)
+    move.l  124(a2),d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    move.l  d2,116(a2)
+    rts
+.right:
+    neg.w   d6
+    cmpi.w  #3,d6
+    bhi.w   .rm
+    subq.w  #1,d6
+.r1:
+    lsr.w   (a2)
+    roxr.w  8(a2)
+    roxr.w  16(a2)
+    roxr.w  24(a2)
+    roxr.w  32(a2)
+    roxr.w  40(a2)
+    roxr.w  48(a2)
+    roxr.w  56(a2)
+    roxr.w  64(a2)
+    roxr.w  72(a2)
+    roxr.w  80(a2)
+    roxr.w  88(a2)
+    roxr.w  96(a2)
+    roxr.w  104(a2)
+    roxr.w  112(a2)
+    roxr.w  120(a2)
+    lsr.w   2(a2)
+    roxr.w  10(a2)
+    roxr.w  18(a2)
+    roxr.w  26(a2)
+    roxr.w  34(a2)
+    roxr.w  42(a2)
+    roxr.w  50(a2)
+    roxr.w  58(a2)
+    roxr.w  66(a2)
+    roxr.w  74(a2)
+    roxr.w  82(a2)
+    roxr.w  90(a2)
+    roxr.w  98(a2)
+    roxr.w  106(a2)
+    roxr.w  114(a2)
+    roxr.w  122(a2)
+    lsr.w   4(a2)
+    roxr.w  12(a2)
+    roxr.w  20(a2)
+    roxr.w  28(a2)
+    roxr.w  36(a2)
+    roxr.w  44(a2)
+    roxr.w  52(a2)
+    roxr.w  60(a2)
+    roxr.w  68(a2)
+    roxr.w  76(a2)
+    roxr.w  84(a2)
+    roxr.w  92(a2)
+    roxr.w  100(a2)
+    roxr.w  108(a2)
+    roxr.w  116(a2)
+    roxr.w  124(a2)
+    lsr.w   6(a2)
+    roxr.w  14(a2)
+    roxr.w  22(a2)
+    roxr.w  30(a2)
+    roxr.w  38(a2)
+    roxr.w  46(a2)
+    roxr.w  54(a2)
+    roxr.w  62(a2)
+    roxr.w  70(a2)
+    roxr.w  78(a2)
+    roxr.w  86(a2)
+    roxr.w  94(a2)
+    roxr.w  102(a2)
+    roxr.w  110(a2)
+    roxr.w  118(a2)
+    roxr.w  126(a2)
+    dbra    d6,.r1
+    rts
+.rm:
+    moveq   #16,d7
+    sub.w   d6,d7
+    move.l  #$FFFFFFFF,d4       ; d4: per word, the low 16 - n bits
+    lsr.w   d6,d4
+    move.w  d4,d0
+    swap    d4
+    move.w  d0,d4
+    move.l  d4,d3
+    not.l   d3                  ; d3: the high n bits
+    move.l  120(a2),d0
+    move.l  112(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,120(a2)
+    move.l  104(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,112(a2)
+    move.l  96(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,104(a2)
+    move.l  88(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,96(a2)
+    move.l  80(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,88(a2)
+    move.l  72(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,80(a2)
+    move.l  64(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,72(a2)
+    move.l  56(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,64(a2)
+    move.l  48(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,56(a2)
+    move.l  40(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,48(a2)
+    move.l  32(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,40(a2)
+    move.l  24(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,32(a2)
+    move.l  16(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,24(a2)
+    move.l  8(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,16(a2)
+    move.l  (a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,8(a2)
+    move.l  124(a2),d0
+    move.l  116(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,124(a2)
+    move.l  108(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,116(a2)
+    move.l  100(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,108(a2)
+    move.l  92(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,100(a2)
+    move.l  84(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,92(a2)
+    move.l  76(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,84(a2)
+    move.l  68(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,76(a2)
+    move.l  60(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,68(a2)
+    move.l  52(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,60(a2)
+    move.l  44(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,52(a2)
+    move.l  36(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,44(a2)
+    move.l  28(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,36(a2)
+    move.l  20(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,28(a2)
+    move.l  12(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,20(a2)
+    move.l  4(a2),d1
+    move.l  d0,d2
+    lsr.l   d6,d2
+    and.l   d4,d2
+    move.l  d1,d0
+    lsl.l   d7,d1
+    and.l   d3,d1
+    or.l    d1,d2
+    move.l  d2,12(a2)
     rts
 
 ; line_fxr: the tile columns rg_col0.. (rg_ncol of them, an even number from
