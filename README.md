@@ -510,13 +510,21 @@ Options worth knowing:
   VBLs behind; further than that is let go).
 - `--hscroll-step PIXELS`: while a part of the picture moves sideways, its
   scroll is rounded down to this many pixels; the exact scroll comes back
-  as soon as it stops. 8 (the default): the lines are moved by bytes
-  (movep, all four planes at once) and only the new column is drawn. 16:
-  moved by bit-plane words, fastest, but in big steps (Zelda: 16, its
-  screen scroll went from 6-7 to about 30 frames a second). 1: exact, but
-  every line is drawn again each frame. Lines that are all colour 0 (a
-  sky) are not moved and not copied to the screen again. Super Mario
-  Bros. 1-1 while it scrolls, in Hatari: 9 frames a second at 1, 41 at 8.
+  once it has stood still for 6 frames (a game that scrolls a pixel or two
+  a frame stops for a frame now and then; that must not redraw the picture).
+  The background is kept in 16 / PIXELS copies ("images"), one for each way
+  the scroll sits inside a 16-pixel word, and every copy is moved by whole
+  bit-plane words only (a word is 16 pixels) and gets only its new columns
+  drawn. 8 (the default): 2 copies, 64 KB. 4: 4 copies, 128 KB, smoother.
+  2: 8 copies, 256 KB (a 1 MB ST). If the copies do not fit `--mem-limit`
+  the step goes up (2 -> 4 -> 8) and then to one copy, and the log says so.
+  16: one copy, moved by words, fastest, big steps (Zelda: its screen
+  scroll went from 6-7 to about 30 frames a second). 1: exact, but every
+  line is drawn again each frame. Lines that are all colour 0 (a sky) are
+  not moved and not copied to the screen again. Super Mario Bros. 1-1
+  while it scrolls, in Hatari: 9 frames a second at 1, 40 at 8 (35 instead
+  of 28 on a picture with no empty lines), about 20 at 4 (every 4-pixel
+  step moves every line by a word: smoothness costs speed).
 - `--no-idioms`: translate the common patterns (VRAM fill loops, see
   Translator) instruction by instruction, as before. For comparing speed
   or looking for a bug.

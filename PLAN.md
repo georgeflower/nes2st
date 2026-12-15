@@ -670,10 +670,31 @@ All generic:
   "sky" (empty rows, rows with a tile every 8 columns); words over a sky.
 Super Mario Bros. 1-1 while scrolling (Hatari): 22.4 -> 41.2 frames a
 second at step 8 (9 exact before).
-Not done from that session: copies of the background for smooth 2- and
-4-pixel steps (32 KB each, each at its own fine x), and keeping the
-background as a ring so a scroll moves no lines at all (needs the sprite
-restore to read through a per-line offset).
+Images of the background (Dec 2026). `--hscroll-step 8/4/2` keep 2/4/8
+copies of the background (`bgbuf`, `lkey`, `lblank`, `last_par` and the
+rows changed meanwhile each exist once per copy). The copy for a frame is
+`(x & 15) >> log2(step)`, x of the part that scrolls (below the split, if
+any); `select_image` (after frame_params, only built when there are 2 or
+more copies) swaps `last_par` and `lblank`, points `bg_cur` and `lkey_cur`
+at the copy, merges `pend_dirty` (the nametable rows written while it was
+away; rowdirty of this frame goes to the others first, so no row bounces
+between copies) and marks the lines to copy again: the lines of a part
+that moved in the last 3 frames (`prev_par`), except lines that are empty in
+every copy. Each copy only ever moves by a multiple of 16 pixels, so
+region_h moves words (fine x is the same in both); with fine x the new
+columns come from `line_fxr` (tiles col0..col0+ncol, one more tile than
+columns). forget_keys forgets every copy. The build keeps the copies
+within `--mem-limit` (step up, then one copy). hquant keeps the rounded
+scroll until the part has stood still for HQ_HOLD (6) frames.
+Super Mario Bros. 1-1 scrolling (Hatari): step 8 41.2 -> 40.2 fps (the
+sky was already free), 28.4 -> 35.0 with no empty lines; step 4 about 20.
+A real ring buffer (no moves at all) is NOT done: the sprite restore and
+bgcut would have to read through a per-line offset, and an even/odd ring
+needs about 100 KB; the copies get the moves down to one word a line.
+Tests: test_moving_sideways_images (8 steps, split, sky),
+test_moving_sideways_smooth (steps 4 and 2), test_images_give_way_to_memory.
+Not done: the exact picture at a stop is still drawn line by line
+(line_fx, about a tenth of the time in Mario when it keeps stopping).
 
 ## 5. Hooks: where the ST-native work lives
 

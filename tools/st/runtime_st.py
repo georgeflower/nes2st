@@ -47,11 +47,11 @@ KEY_ESC = 0x01
 
 
 def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, chr_slots=0,
-               sc_n=SC_N):
+               sc_n=SC_N, copies=1):
     """(name, size, alignment) of everything that needs no space on disk."""
     longs = ["tick", "last_tick", "pend_base", "old_vbl", "old_acia", "old_ssp", "old_sp",
              "old_phys", "old_log", "scr_back", "scr_front", "rg_dest", "frames", "main_sp",
-             "nmi_ret"]
+             "nmi_ret", "bg_cur", "lkey_cur"]
     words = ["ppu_t", "ppu_v", "top_t", "split_y", "v2006", "old_rez", "rg_v", "rg_y",
              "rg_y1", "rg_key", "fatal_pc", "fatal_col"]
     bytes_ = ["ppu_ctrl", "ppu_mask", "ppu_status", "ppu_oamaddr", "ppu_w", "ppu_finex",
@@ -81,13 +81,14 @@ def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, ch
            ("env_decay", 4, 2), ("apu_per", 4, 2), ("sw_div", 2, 2), ("sw_rel", 2, 2),
            ("ym_shadow", 12, 2), ("full_a", 1, 1), ("full_b", 1, 1), ("par_both", 1, 1),
            ("old_par", 20, 4), ("rg_delta", 2, 2), ("rg_s0", 2, 2), ("rg_s1", 2, 2),
-           ("rg_keep", 2, 2), ("rg_bym", 1, 1), ("rg_ncol", 2, 2), ("rg_col0", 2, 2), ("hs_v", 2, 2),
-           ("hs_y", 2, 2), ("hx_a", 2, 2), ("hx_b", 2, 2), ("apu_en", 1, 1), ("tri_lin", 1, 1), ("tri_rel", 1, 1), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
-           ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1), ("rg_built", 1, 1), ("keys_ok", 1, 1), ("rg_cmask", 4, 4), ("rg_lmask", 4, 4), ("rg_khi", 4, 4), ("lkey", 800, 4),
+           ("rg_keep", 2, 2), ("rg_bym", 1, 1), ("cur_img", 1, 1), ("img_blank", 200 * copies, 4),
+           ("img_par", 20 * copies, 4), ("prev_par", 40, 4), ("pend_dirty", 256 * copies, 4), ("rg_ncol", 2, 2), ("rg_col0", 2, 2), ("hs_v", 2, 2),
+           ("hs_y", 2, 2), ("hx_a", 4, 2), ("hx_b", 4, 2), ("apu_en", 1, 1), ("tri_lin", 1, 1), ("tri_rel", 1, 1), ("bg_full", 1, 1), ("chr_dirty", 1, 1),
+           ("pal_dirty", 1, 1), ("back_idx", 1, 1), ("any_dirty", 1, 1), ("rg_draw", 1, 1), ("rg_built", 1, 1), ("keys_ok", 1, 1), ("rg_cmask", 4, 4), ("rg_lmask", 4, 4), ("rg_khi", 4, 4), ("lkey", 800 * copies, 4),
            ("fatal_txt", 16, 2), ("last_interp", 2, 2), ("ap_ptr", 4, 4), ("fs_done", 1, 1)]
     out += [(n, 4, 4) for n in longs] + [(n, 2, 2) for n in words] + [(n, 1, 1) for n in bytes_]
     out += [(n, size, min(size, 4)) for n, size in sprite_bss()]
-    out += [("screens", screens * SCREEN_BYTES + 256, 4), ("bgbuf", SCREEN_BYTES, 4),
+    out += [("screens", screens * SCREEN_BYTES + 256, 4), ("bgbuf", SCREEN_BYTES * copies, 4),
             ("stack", STACK_SIZE, 4)]
     if slots:
         out += [("slot_bank", 8, 2), ("slot_age", 16, 2), ("slot_clock", 2, 2),
@@ -98,12 +99,13 @@ def bss_layout(screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True, ch
 
 
 def bss_symbols(start, screens=2, slots=0, slot_size=0x4000, chr_buf=True, wram=True,
-                chr_slots=0, sc_n=SC_N):
+                chr_slots=0, sc_n=SC_N, copies=1):
     """Symbol -> address for a BSS starting at `start`; also bss_len. On a
     real ST (not the test build) one screen is TOS's own (screens=1);
     `slots`: 16 KB places to unpack packed ROM banks into."""
     syms, a = {}, start
-    for name, size, align in bss_layout(screens, slots, slot_size, chr_buf, wram, chr_slots, sc_n):
+    for name, size, align in bss_layout(screens, slots, slot_size, chr_buf, wram, chr_slots, sc_n,
+                                           copies):
         a = (a + align - 1) & ~(align - 1)
         syms[name] = a
         a += size
@@ -176,9 +178,13 @@ pmask:                  ; attribute palette -> plane 2 and 3 masks
 class StSource:
     def __init__(self, mapper, mapper_obj, chr_ram, prg_banks, fixed, entries, top=24,
                  test=False, autoplay=None, split_delay=2, max_skip=1, hstep=1, region="pal",
-                 bank_plan=None, layout=None, wram=True, sc_n=SC_N):
+                 bank_plan=None, layout=None, wram=True, sc_n=SC_N, copies=None):
         self.mapper = mapper          # iNES mapper number
         self.sc_n = sc_n              # sprite cache entries (a power of 2)
+        # images of the background: one for every phase of the scroll inside
+        # a 16-pixel word (16 / step), so a step moves whole words only
+        want = 16 // hstep if hstep in (2, 4, 8) else 1
+        self.copies = copies if copies is not None and copies == want else 1
         # PRG bank unit, where the fixed banks start (CPU address, PRG offset)
         lay = layout or {"U": 0x4000, "fixed_start": 0xC000, "fixed_off": fixed * 0x4000}
         self.U = lay["U"]
@@ -496,6 +502,8 @@ start:
     move.l  #screens+255,d0
     andi.l  #$FFFFFF00,d0
     move.l  d0,scr_front
+    move.l  #bgbuf,bg_cur
+    move.l  #lkey,lkey_cur
 {second_screen}
 {os_screen}
 {chr_copy}
@@ -2211,7 +2219,12 @@ frame_start:
 .hq:"""
             hquant = f"""
 ; hquant: while a part moves sideways, its scroll is rounded down to
-; {self.hstep} pixels (a0 = its v word and fine x, a1 = its last x)
+; {self.hstep} pixels (a0 = its v word and fine x, a1 = its last x and for
+; how many frames it has stayed the same). It is exact again only once it has
+; stood still for HQ_HOLD frames: a game that scrolls a pixel or two a frame
+; stands still for a frame now and then, and drawing the exact picture for
+; that frame (and again when it moves on) would cost more than the whole
+; step.
 hquant:
     move.w  (a0),d0
     move.w  d0,d1
@@ -2227,7 +2240,15 @@ hquant:
     move.w  (a1),d2
     move.w  d1,(a1)
     cmp.w   d2,d1
-    beq.s   .still              ; not moving: exact
+    bne.s   .mv
+    move.w  2(a1),d2
+    cmpi.w  #HQ_HOLD,d2
+    bcc.s   .still              ; not moving for a while: exact
+    addq.w  #1,2(a1)
+    bra.s   .q
+.mv:
+    clr.w   2(a1)
+.q:
     andi.w  #${0x1FF & ~(self.hstep - 1):X},d1
     andi.w  #$FBE0,d0
     move.w  d1,d2
@@ -2246,6 +2267,273 @@ hquant:
 """
         else:
             hquant_call = hquant = ""
+        K = self.copies
+        if K > 1:
+            shift = self.hstep.bit_length() - 1
+            sel_call = "    bsr.w   select_image\n"
+            forget_images = f"""    lea     img_par,a0
+    move.w  #{5 * K - 1},d1
+.fp:
+    move.l  d0,(a0)+            ; no image has anything to move from
+    dbra    d1,.fp
+    lea     prev_par,a0
+    moveq   #9,d1
+.fq:
+    move.l  d0,(a0)+
+    dbra    d1,.fq
+    lea     img_blank,a0
+    move.w  #{50 * K - 1},d1
+.fb:
+    clr.l   (a0)+
+    dbra    d1,.fb
+    lea     pend_dirty,a0
+    move.w  #{64 * K - 1},d1
+.fd:
+    clr.l   (a0)+
+    dbra    d1,.fd
+"""
+            sel_code = f"""
+; select_image: the background is kept {K} times, one for each way the scroll
+; sits inside a 16-pixel word (x & 15, in steps of {self.hstep}). An image is
+; always moved by whole words, so only the new columns are drawn. The image
+; for this frame follows the part that scrolls (below the split, if any);
+; each has its own last_par, lines' keys, empty lines (lblank) and the
+; nametable rows that changed while it was not the one on show.
+select_image:
+    lea     cur_par,a0
+    moveq   #0,d0
+    tst.b   (a0)
+    beq.s   .idx
+    lea     4(a0),a0
+    tst.b   cur_par+1
+    beq.s   .x
+    addq.l  #4,a0
+.x:
+    move.w  (a0),d1
+    andi.w  #1,d1
+    lsl.w   #3,d1
+    moveq   #0,d2
+    move.b  2(a0),d2
+    andi.w  #7,d2
+    or.w    d2,d1               ; x & 15
+    lsr.w   #{shift},d1
+    move.w  d1,d0
+.idx:                           ; d0 = the image for this frame
+    moveq   #0,d6
+    move.b  cur_img,d6          ; the one on show last time
+    tst.b   any_dirty
+    beq.s   .nsp
+    lea     pend_dirty,a0       ; this frame's changed rows go to the others
+    moveq   #0,d3
+.sj:
+    cmp.b   d0,d3
+    beq.s   .skp
+    lea     rowdirty,a1
+    moveq   #63,d1
+.sw:
+    move.l  (a1)+,d2
+    or.l    d2,(a0)+
+    dbra    d1,.sw
+    bra.s   .nxt
+.skp:
+    lea     256(a0),a0
+.nxt:
+    addq.b  #1,d3
+    cmpi.b  #{K},d3
+    bne.s   .sj
+.nsp:
+    cmp.b   d6,d0
+    beq.w   .upd
+    move.b  d0,cur_img
+    move.w  d6,d1               ; keep the old image's state
+    mulu    #20,d1
+    lea     img_par,a0
+    adda.w  d1,a0
+    lea     last_par,a1
+    moveq   #4,d1
+.s1:
+    move.l  (a1)+,(a0)+
+    dbra    d1,.s1
+    move.w  d0,d1               ; and take the new one's
+    mulu    #20,d1
+    lea     img_par,a0
+    adda.w  d1,a0
+    lea     last_par,a1
+    moveq   #4,d1
+.s2:
+    move.l  (a0)+,(a1)+
+    dbra    d1,.s2
+    move.w  d6,d1
+    mulu    #200,d1
+    lea     img_blank,a0
+    adda.w  d1,a0
+    lea     lblank,a1
+    moveq   #49,d1
+.s3:
+    move.l  (a1)+,(a0)+
+    dbra    d1,.s3
+    move.w  d0,d1
+    mulu    #200,d1
+    lea     img_blank,a0
+    adda.w  d1,a0
+    lea     lblank,a1
+    moveq   #49,d1
+.s4:
+    move.l  (a0)+,(a1)+
+    dbra    d1,.s4
+    move.w  d0,d1
+    mulu    #{SCREEN_BYTES},d1
+    addi.l  #bgbuf,d1
+    move.l  d1,bg_cur
+    move.w  d0,d1
+    mulu    #800,d1
+    addi.l  #lkey,d1
+    move.l  d1,lkey_cur
+    move.w  d0,d1               ; the rows that changed while it was away
+    lsl.w   #8,d1
+    lea     pend_dirty,a0
+    adda.w  d1,a0
+    lea     rowdirty,a1
+    moveq   #63,d1
+    moveq   #0,d3
+.pd:
+    move.l  (a0),d2
+    or.l    d2,(a1)+
+    or.l    d2,d3
+    clr.l   (a0)+
+    dbra    d1,.pd
+    tst.l   d3
+    beq.s   .cp
+    st      any_dirty
+.cp:
+    ; the screens show other images: the lines of a part that moved in the
+    ; last 3 frames, and are not empty in every image, are copied again
+    lea     cur_par,a0
+    lea     prev_par,a1
+    lea     prev_par+20,a2
+    moveq   #12,d1              ; mirroring: everything
+.mir:
+    move.l  0(a0,d1.w),d2
+    cmp.l   0(a1,d1.w),d2
+    bne.w   .all
+    cmp.l   0(a2,d1.w),d2
+    bne.w   .all
+    addq.w  #4,d1
+    cmpi.w  #20,d1
+    bne.s   .mir
+    move.l  (a0),d2             ; background on, split, split line
+    cmp.l   (a1),d2
+    bne.w   .all
+    cmp.l   (a2),d2
+    bne.w   .all
+    moveq   #0,d4               ; top part moved?
+    move.l  4(a0),d2
+    cmp.l   4(a1),d2
+    bne.s   .t1
+    cmp.l   4(a2),d2
+    beq.s   .t2
+.t1:
+    moveq   #1,d4
+.t2:
+    moveq   #0,d5               ; bottom part moved?
+    move.l  8(a0),d2
+    cmp.l   8(a1),d2
+    bne.s   .b1
+    cmp.l   8(a2),d2
+    beq.s   .b2
+.b1:
+    moveq   #1,d5
+.b2:
+    move.w  #200,d3             ; the split line on the ST screen
+    tst.b   cur_par+1
+    beq.s   .l2
+    move.w  cur_par+2,d3
+    subi.w  #TOP,d3
+    bpl.s   .l1
+    moveq   #0,d3
+.l1:
+    cmpi.w  #200,d3
+    bls.s   .l2
+    move.w  #200,d3
+.l2:
+    tst.b   cur_par+1
+    bne.s   .sp
+    move.w  d4,d5               ; no split: one part
+    clr.w   d3
+    move.w  #200,d3
+.sp:
+    moveq   #0,d6               ; lines d6..d7
+    moveq   #0,d7
+    tst.w   d4
+    beq.s   .nt
+    move.w  d3,d7
+.nt:
+    tst.w   d5
+    beq.s   .nb
+    tst.w   d4
+    bne.s   .both
+    move.w  d3,d6
+.both:
+    move.w  #200,d7
+.nb:
+    bra.s   .rng
+.all:
+    moveq   #0,d6
+    move.w  #200,d7
+.rng:
+    lsr.w   #2,d6               ; in groups of 4 lines
+    addq.w  #3,d7
+    lsr.w   #2,d7
+    sub.w   d6,d7
+    ble.s   .upd
+    subq.w  #1,d7
+    lea     linecopy,a0
+    lea     img_blank,a3
+    move.w  d6,d1
+    lsl.w   #2,d1
+    adda.w  d1,a0
+    adda.w  d1,a3
+.ml:
+    moveq   #0,d1
+    movea.l a3,a1
+    moveq   #{K - 1},d2
+.mj:
+    move.l  (a1),d3             ; empty lines are 1: anything else is copied
+    eori.l  #$01010101,d3
+    or.l    d3,d1
+    lea     200(a1),a1
+    dbra    d2,.mj
+    move.l  d1,d3
+    andi.l  #$7F7F7F7F,d3
+    addi.l  #$7F7F7F7F,d3
+    or.l    d1,d3
+    andi.l  #$80808080,d3
+    lsr.l   #7,d3
+    move.l  d3,d1
+    lsl.l   #8,d1
+    sub.l   d3,d1               ; $FF where a line is to be copied
+    or.l    d1,(a0)
+    or.l    d1,200(a0)
+    addq.l  #4,a0
+    addq.l  #4,a3
+    dbra    d7,.ml
+.upd:
+    lea     prev_par+20,a1      ; the last 2 frames' parameters
+    lea     prev_par,a0
+    moveq   #4,d1
+.p1:
+    move.l  (a0)+,(a1)+
+    dbra    d1,.p1
+    lea     cur_par,a1
+    lea     prev_par,a0
+    moveq   #4,d1
+.p2:
+    move.l  (a1)+,(a0)+
+    dbra    d1,.p2
+    rts
+"""
+        else:
+            sel_call = sel_code = forget_images = ""
         return f"""
 ; ---------------------------------------------------------------------------
 ; drawing the background
@@ -2253,6 +2541,7 @@ hquant:
 TOP     equ {top}
 MAX_SKIP equ {self.max_skip}
 MAX_LAG equ 3
+HQ_HOLD equ 6
 SC_N    equ {self.sc_n}
 PAR_LONGS equ 5
 SPE     equ 28
@@ -2270,7 +2559,7 @@ render_frame:
 .pal:
     bsr.w   frame_params
 @@RF_CHR@@
-    ; what moved: above the split, below it, or everything (then every
+{sel_call}    ; what moved: above the split, below it, or everything (then every
     ; line of that part is drawn again)
     sf      full_a
     sf      full_b
@@ -2416,7 +2705,7 @@ frame_params:
 .done:
 {hquant_call}
     rts
-{hquant}
+{hquant}{sel_code}
 ; region: one part of the picture (d0 = 4: above the split, 8: below;
 ; rg_y..rg_y1 its NES lines, bg_full set when it moved). When it moved
 ; only up or down, the lines still on show are moved in bgbuf and only the
@@ -2487,7 +2776,8 @@ region:
     move.w  d5,d0
     subi.w  #TOP,d0
     mulu    #160,d0
-    lea     bgbuf+16,a0
+    movea.l bg_cur,a0
+    lea     16(a0),a0
     adda.l  d0,a0               ; first line of the part
     move.w  d1,d0
     mulu    #160,d0
@@ -2497,7 +2787,7 @@ region:
     move.w  d5,d4               ; and the lines' keys with them
     subi.w  #TOP,d4
     lsl.w   #2,d4
-    lea     lkey,a5
+    movea.l lkey_cur,a5
     adda.w  d4,a5
     move.w  d1,d4
     lsl.w   #2,d4
@@ -2523,7 +2813,7 @@ region:
     move.w  d6,d4               ; and the lines' keys with them
     subi.w  #TOP,d4
     lsl.w   #2,d4
-    lea     lkey,a5
+    movea.l lkey_cur,a5
     adda.w  d4,a5
     move.w  d1,d4
     lsl.w   #2,d4
@@ -2585,8 +2875,6 @@ region_h:
     eor.w   d3,d1
     andi.w  #$7BE0,d1           ; not up or down
     bne.w   bg_region
-    tst.b   rg_fx
-    bne.w   bg_region
     move.w  d4,d5
     bsr.w   .hx
     move.w  d5,d1
@@ -2623,6 +2911,8 @@ region_h:
     sf      rg_bym
     btst    #0,d1
     beq.s   .hw
+    tst.b   rg_fx
+    bne.w   bg_region           ; (with fine x only whole words are moved)
     st      rg_bym              ; odd tiles: moved by bytes
     move.w  d1,rg_delta         ; (in tiles)
     bra.s   .hv
@@ -2668,7 +2958,8 @@ region_h:
     lea     lblank,a0
     adda.w  d1,a0
     mulu    #160,d1
-    lea     bgbuf+16,a2
+    movea.l bg_cur,a2
+    lea     16(a2),a2
     adda.l  d1,a2
     move.b  (a0),d0             ; all colour 0: moving changes nothing
     beq.w   .unk
@@ -2829,14 +3120,17 @@ region_h:
     movem.l a2,-(sp)
     move.w  rg_col0,d6
     move.w  rg_ncol,d7
-    subq.w  #1,d7
+    tst.b   rg_fx
+    bne.s   .bsf
+    subq.w  #1,d7               ; (with fine x one more tile)
+.bsf:
     bsr.w   build_some
     movem.l (sp)+,a2
 .same:
     move.w  hs_y,d0             ; the line's key
     subi.w  #TOP,d0
     lsl.w   #2,d0
-    lea     lkey,a0
+    movea.l lkey_cur,a0
     move.l  rg_khi,d1
     move.w  hs_v,d1
     andi.w  #$73FF,d1
@@ -2844,10 +3138,16 @@ region_h:
     move.w  hs_v,d5
     rol.w   #4,d5
     andi.w  #7,d5               ; fine y
+    tst.b   rg_fx
+    beq.s   .nofx
+    bsr.w   line_fxr
+    bra.s   .fxd
+.nofx:
     move.w  rg_col0,d6
     move.w  rg_ncol,d7
     subq.w  #1,d7
     bsr.w   line_cols
+.fxd:
     move.w  hs_y,d1             ; an empty line: still empty with the new columns?
     subi.w  #TOP,d1
     lea     lblank,a0
@@ -2970,12 +3270,12 @@ vpos:
 ; forget_keys: no line of bgbuf is known to show anything
 forget_keys:
     lea     lkey,a0
-    move.w  #199,d1
+    move.w  #{200 * self.copies - 1},d1
     moveq   #-1,d0
 .f:
     move.l  d0,(a0)+
     dbra    d1,.f
-forget_blank:                   ; no line known to be empty (lblank; no registers)
+{forget_images}forget_blank:                   ; no line known to be empty (lblank; no registers)
     move.l  a0,-(sp)
     lea     lblank+200,a0
     clr.l   -(a0)
@@ -3069,7 +3369,8 @@ row_khi:
 ; clear_bg: the NES part of the background picture to colour 0
 clear_bg:
     bsr.w   forget_keys
-    lea     bgbuf+16,a0
+    movea.l bg_cur,a0
+    lea     16(a0),a0
     move.w  #199,d1
     moveq   #0,d0
 .lp:
@@ -3091,7 +3392,7 @@ clear_bg:
 ; screen, for the sprites that are not staying as they are
 restore_spots:
     move.l  sp_plist,a1
-    lea     bgbuf,a0
+    movea.l bg_cur,a0
     move.l  scr_back,a2
     move.w  (a1),d1
     lea     4(a1),a1
@@ -3377,7 +3678,8 @@ copy_lines:
     beq.s   .s0
     lea     200(a1),a1
 .s0:
-    lea     bgbuf+16,a0
+    movea.l bg_cur,a0
+    lea     16(a0),a0
     move.l  scr_back,a2
     lea     16(a2),a2
     move.w  #199,d7
@@ -3530,7 +3832,7 @@ bg_region:
     subi.w  #TOP,d1
     move.w  d1,d2
     lsl.w   #2,d2
-    lea     lkey,a0
+    movea.l lkey_cur,a0
     adda.w  d2,a0
     move.l  rg_khi,d3
     move.w  rg_v,d0
@@ -3561,7 +3863,8 @@ bg_region:
     lea     200(a0),a0
     st      0(a0,d1.w)
     mulu    #160,d1
-    lea     bgbuf+16,a2
+    movea.l bg_cur,a2
+    lea     16(a2),a2
     adda.l  d1,a2
     move.w  rg_v,d5
     rol.w   #4,d5
@@ -3770,6 +4073,78 @@ line_fx:
     dbra    d5,.o
     rts
 
+; line_fxr: the tile columns rg_col0.. (rg_ncol of them, an even number from
+; an even column) of a line with fine x rg_fx. a2 = the line in bgbuf, d5 =
+; fine y; the tiles col0 .. col0 + ncol are in tiles.
+line_fxr:
+    move.l  a2,-(sp)
+    lea     tiles,a3
+    move.w  rg_col0,d0
+    mulu    #6,d0
+    adda.w  d0,a3
+    lea     linebuf,a1
+    move.w  rg_ncol,d7          ; (one more tile than columns)
+.bld:
+    move.l  (a3)+,a0
+    move.b  (a3)+,d2
+    move.b  (a3)+,d3
+    move.b  0(a0,d5.w),d0
+    move.b  8(a0,d5.w),d1
+    move.b  d0,d4
+    lsl.w   #8,d4
+    move.b  d1,d4
+    swap    d4
+    or.b    d1,d0
+    and.b   d0,d2
+    and.b   d0,d3
+    move.b  d2,d4
+    lsl.w   #8,d4
+    move.b  d3,d4
+    move.l  d4,(a1)+
+    dbra    d7,.bld
+    move.w  rg_col0,d0
+    lsr.w   #1,d0
+    lsl.w   #3,d0
+    adda.w  d0,a2
+    moveq   #0,d6
+    move.b  rg_fx,d6
+    moveq   #8,d7
+    sub.w   d6,d7
+    move.w  d6,d0
+    lsl.w   #2,d0
+    lea     bg_m1,a0
+    move.l  0(a0,d0.w),d3
+    lea     bg_m2,a0
+    move.l  0(a0,d0.w),d4
+    lea     linebuf,a1
+    move.l  (a1)+,d0
+    move.w  rg_ncol,d5
+    lsr.w   #1,d5
+    subq.w  #1,d5
+.o:
+    move.l  (a1)+,d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    movep.l d2,0(a2)
+    move.l  (a1)+,d1
+    move.l  d0,d2
+    lsl.l   d6,d2
+    and.l   d3,d2
+    move.l  d1,d0
+    lsr.l   d7,d1
+    and.l   d4,d1
+    or.l    d1,d2
+    movep.l d2,1(a2)
+    addq.l  #8,a2
+    dbra    d5,.o
+    movea.l (sp)+,a2
+    rts
+
 ; build_palette: the 16 ST colours, and each sprite colour's ST colour
 build_palette:
     lea     nes_pal,a0
@@ -3938,7 +4313,7 @@ draw_sprites:
     move.l  a0,sp_ent
     lea     rep_tab,a1
     lea     sp_par,a6
-    move.l  #bgbuf,d0           ; from the screen to the background copy
+    move.l  bg_cur,d0           ; from the screen to the background copy
     sub.l   scr_back,d0
     move.l  d0,28(a6)
     bra.w   .next

@@ -152,7 +152,8 @@ def translate(rom, trace, log, omit=()):
 
 def build_program(rom, trace=None, log=None, top=24, test=False, translated=None, autoplay=None,
                   split_delay=2, max_skip=1, hstep=1, region=None, mem_limit=None,
-                  bank_plan=None, bank_slots=None, chr_plan=None, big_limit=None):
+                  bank_plan=None, bank_slots=None, chr_plan=None, big_limit=None,
+                  copies=None):
     """Returns a Program. `translated` = (analysis, translator, source) to
     reuse a translation. `mem_limit` (KB): if the program (with its BSS)
     would need more on a real ST, the banks the traces saw least are kept
@@ -160,7 +161,13 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
     {"cold": [banks], "slots": n}). `big_limit` (KB): if the program cannot
     be made to fit `mem_limit` (a 512 KB ST), it is built for a 1 MB ST
     with this limit instead, and the log says so. prog.info["machine"]
-    says which ST the program needs."""
+    says which ST the program needs.
+
+    `copies`: images of the background kept, one for each phase of the
+    scroll inside a 16-pixel word (32 KB each); with `hstep` 2, 4 or 8 that
+    is 8, 4 or 2 by default (None), so a scroll step moves whole words
+    only. If they do not fit `mem_limit` the step goes up (4, 8) and then
+    to a single image, and the log says so. 1: a single image."""
     from tools.progress import Log
     log = log or Log(quiet=True)
     an, tr, game_src = translated or translate(rom, trace, log)
@@ -196,8 +203,25 @@ def build_program(rom, trace=None, log=None, top=24, test=False, translated=None
         cu = chr_unit(cart.mapper)
         chr_plan = dict(chr_plan, packed={b: pack(bytes(cart.chr[b * cu:(b + 1) * cu]))
                                           for b in chr_plan["cold"]})
+    asked_step = hstep
+    kw["copies"] = copies if copies is not None else (16 // hstep if hstep in (2, 4, 8) else 1)
     prog = _assemble(cart, nes, tr, entries, game_src, kw, bank_plan, log, chr_plan)
     need = prog.info["memory"]
+    while copies is None and kw["copies"] > 1 and mem_limit and not test \
+            and need > mem_limit * 1024:
+        # no room for all the images: bigger steps need fewer (step 8: 2),
+        # and last of all one image
+        if kw["hstep"] < 8:
+            kw["hstep"] *= 2
+            kw["copies"] = 16 // kw["hstep"]
+        else:
+            kw["copies"] = 1
+        prog = _assemble(cart, nes, tr, entries, game_src, kw, bank_plan, log, chr_plan)
+        log.info(f"Memory: {need // 1024} KB; {prog.info['memory'] // 1024} KB with "
+                 f"{kw['copies']} image(s) of the background at --hscroll-step {kw['hstep']}"
+                 + (f" (you asked for {asked_step})" if kw["hstep"] != asked_step else ""))
+        need = prog.info["memory"]
+        hstep = kw["hstep"]
     if mem_limit and not test and need > mem_limit * 1024:
         # short of memory: first a smaller sprite cache (12 KB less)
         from .runtime_st import SC_N_SMALL
@@ -438,7 +462,7 @@ def _assemble(cart, nes, tr, entries, game_src, kw, plan, log, chr_plan=None):
         bss, bss_len = bss_symbols(base + text_len, screens, nslots, U,
                                    chr_buf=not st.chr_banked, wram=kw["wram"],
                                    chr_slots=(chr_plan["slots"] if chr_plan else 0)
-                                   * chr_unit(cart.mapper) // 0x1000, sc_n=st.sc_n)
+                                   * chr_unit(cart.mapper) // 0x1000, sc_n=st.sc_n, copies=st.copies)
         syms.update(bss)
         syms["bss_len"] = bss_len
         return syms, text_len, bss_len
@@ -486,5 +510,5 @@ def _assemble(cart, nes, tr, entries, game_src, kw, plan, log, chr_plan=None):
     prog.parts = (src, prg + chr_rom, sorted(off.items(), key=lambda kv: (kv[1], kv[0])),
                   bss_layout(screens, nslots, U, chr_buf=not st.chr_banked, wram=kw["wram"],
                              chr_slots=(chr_plan["slots"] if chr_plan else 0)
-                             * chr_unit(cart.mapper) // 0x1000, sc_n=st.sc_n))
+                             * chr_unit(cart.mapper) // 0x1000, sc_n=st.sc_n, copies=st.copies))
     return prog

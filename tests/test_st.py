@@ -135,6 +135,11 @@ def picture_rom(scroll_x=0, scroll_y=5, split_x=None, moving=False, tall=False, 
             if sideways == "byte_back":
                 op("EOR", "imm", 0xF8)
             op("STA", "zp", 0x15)
+        elif sideways in ("px4", "px2"):     # 4 (2) pixels every frame
+            op("LDA", "zp", 0x11); op("ASL", "acc")
+            if sideways == "px4":
+                op("ASL", "acc")
+            op("STA", "zp", 0x15)
         elif sideways == "byte3":           # 24 pixels every 4th frame
             op("LDA", "zp", 0x11); op("AND", "imm", 0xFC); op("STA", "zp", 0x14)
             op("ASL", "acc"); op("CLC"); op("ADC", "zp", 0x14); op("ASL", "acc")
@@ -229,17 +234,17 @@ class StTest(unittest.TestCase):
         self.check_picture(5, 9, top=0, split_x=40)
 
     def check_moving(self, split_x=None, frames=40, tall=False, sideways=False, cycle=False,
-                     sky=False):
+                     sky=False, hstep=1):
         rom = picture_rom(0, 5, split_x, moving=True, tall=tall, sideways=sideways, cycle=cycle,
                           sky=sky)
         top = 24
-        prog = build_program(rom, trace_of(rom, 10), top=top, test=True)
+        prog = build_program(rom, trace_of(rom, 10), top=top, test=True, hstep=hstep)
         h = StHarness(prog)
         nes = NES(rom)
         for k in range(frames):
             h.run_frames(1)
             c = h.peek("nes_ram", 1, 0x11)[0]
-            if c < 2:
+            if c < 2 or (hstep > 1 and c < 9):   # (the scroll is rounded until it has stood still)
                 continue
             while nes.bus.ram[0x11] != c:
                 nes.run_frame()
@@ -257,9 +262,16 @@ class StTest(unittest.TestCase):
                         h.save_png(path)
                         self.fail(f"frame {k} (count {c}): x={x} y={y} ${got[y * 320 + x]:03X} "
                                   f"not ${want:03X} (picture in {path})")
-        if sideways in ("byte", "byte_back", "byte3"):   # moved by bytes, not redrawn
+        if hstep == 8 and split_x is None and sideways in ("byte", "byte_back", "byte3"):
+            # images of the background: every move is by whole words
+            self.assertNotEqual(h.peek("rg_keep", 2), b"\0\0")
+            self.assertEqual(h.peek("rg_bym", 1), b"\0")
+        elif sideways in ("px4", "px2"):    # smooth steps: words, with fine x
+            self.assertNotEqual(h.peek("rg_keep", 2), b"\0\0")
+            self.assertEqual(h.peek("rg_bym", 1), b"\0")
+        elif hstep == 1 and sideways in ("byte", "byte_back", "byte3"):   # moved by bytes
             self.assertNotEqual(h.peek("rg_bym", 1), b"\0")
-        elif sideways:  # the lines were really moved by words, not redrawn
+        elif sideways and hstep == 1:  # the lines were really moved by words, not redrawn
             self.assertNotEqual(h.peek("rg_keep", 2), b"\0\0")
 
     def test_moving_picture(self):
@@ -294,6 +306,48 @@ class StTest(unittest.TestCase):
                 with self.subTest(kind=kind, sky=sky):
                     self.check_moving(frames=70, sideways=kind, sky=sky)
 
+    def test_moving_sideways_images(self):
+        """--hscroll-step 8 keeps two images of the background (one for each
+        8-pixel phase inside a word): an image is moved by whole words, the
+        rows written while it was away are drawn when it comes back, and the
+        picture must match every frame."""
+        for kind in ("byte", "byte_back", "byte3"):
+            for sky in (False, True):
+                with self.subTest(kind=kind, sky=sky):
+                    self.check_moving(frames=70, sideways=kind, sky=sky, hstep=8)
+        with self.subTest(split=True):
+            self.check_moving(split_x=30, frames=70, sideways="byte", hstep=8)
+
+    def test_moving_sideways_smooth(self):
+        """--hscroll-step 4 and 2 (4 and 8 images): fine x scroll moved by
+        whole words, the new columns drawn shifted."""
+        for step, kind in ((4, "px4"), (2, "px2"), (2, "px4")):
+            for sky in (False, True):
+                with self.subTest(step=step, kind=kind, sky=sky):
+                    self.check_moving(frames=70, sideways=kind, sky=sky, hstep=step)
+
+    def test_images_give_way_to_memory(self):
+        """The copies of the background are given up, with a note, when the
+        program would not fit: the step goes up first, then one image."""
+        from tools.progress import Log
+        rom = picture_rom(0, 5, None, moving=True, sideways="px4")
+        tr = trace_of(rom, 10)
+        notes = []
+
+        class Notes(Log):
+            def info(self, msg, *a, **k):
+                notes.append(msg)
+        big = build_program(rom, tr, top=24, hstep=2, mem_limit=10000, log=Notes(quiet=True))
+        self.assertEqual([n for n in notes if "image" in n], [])
+        mid = build_program(rom, tr, top=24, hstep=2, mem_limit=300, log=Notes(quiet=True))
+        self.assertIn("4 image(s)", notes[-1])
+        self.assertIn("you asked for 2", notes[-1])
+        notes.clear()
+        one = build_program(rom, tr, top=24, hstep=8, mem_limit=150, log=Notes(quiet=True))
+        self.assertIn("1 image(s)", notes[-1])
+        self.assertGreater(big.info["memory"], mid.info["memory"])
+        self.assertGreater(mid.info["memory"], one.info["memory"])
+
     def test_moving_sideways_sky(self):
         """Words and vertical moves over empty lines (lblank)."""
         self.check_moving(frames=80, sideways=True, sky=True)
@@ -308,8 +362,8 @@ class StTest(unittest.TestCase):
         rom = picture_rom(3, 5, 37)
         prog = build_program(rom, trace_of(rom, 10), top=24, test=True, hstep=16)
         h = StHarness(prog)
-        h.run_frames(6)
-        self.assertEqual(h.rgb(), expected_picture(rom, 6, 24))
+        h.run_frames(14)            # (exact again after a few frames)
+        self.assertEqual(h.rgb(), expected_picture(rom, 14, 24))
 
     def test_ram_matches_6502(self):
         """The ST's own PPU, mapper and controller code against the 6502."""

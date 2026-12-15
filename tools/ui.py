@@ -423,7 +423,7 @@ def build_settings(rom, region, b):
             ("region", f"Region:            {b['region']}  (pal: 50 Hz screen, ntsc: 60 Hz)"),
             ("top", f"First NES line:    {b['top']}  (the ST shows 200 of the 240)"),
             ("max_skip", f"Skip drawing:      up to {b['max_skip']} frame(s) in a row when behind"),
-            ("hscroll_step", f"Sideways scroll:   {b['hscroll_step']} px steps (8 default, 16 fastest, 1 exact and slow)"),
+            ("hscroll_step", f"Sideways scroll:   {b['hscroll_step']} px steps (8 default, 4 and 2 smoother, 16 fastest, 1 exact and slow)"),
             ("split_delay", f"Split delay:       {b['split_delay']} lines after sprite 0"),
             ("mem_limit", f"512 KB ST limit:   {b['mem_limit']} KB  (above it, banks are packed)"),
             ("big_limit", f"1 MB ST limit:     {b['big_limit']} KB  (0: never go to 1 MB)"),
@@ -463,7 +463,9 @@ def build_settings(rom, region, b):
                                     b["max_skip"], 0, 8)
         elif k == "hscroll_step":
             b["hscroll_step"] = int(choose("Sideways scroll step", [
-                ("8", "8 pixels: fast (default), exact again when it stops"),
+                ("8", "8 pixels: fast (default), 64 KB for 2 copies of the background"),
+                ("4", "4 pixels: smoother, 128 KB for 4 copies of the background"),
+                ("2", "2 pixels: smoothest, 256 KB for 8 copies (needs a 1 MB ST)"),
                 ("16", "16 pixels: fastest, moves in big steps"),
                 ("1", "1 pixel: exact, slow (every line drawn again each frame)")], str(b["hscroll_step"])))
         elif k == "split_delay":

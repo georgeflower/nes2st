@@ -150,12 +150,14 @@ def main(argv=None):
     ap.add_argument("--max-skip", type=int, default=1, metavar="N",
                     help="when the ST falls behind, skip drawing up to N frames in a row so "
                          "the game keeps its speed (0: never skip; default 1)")
-    ap.add_argument("--hscroll-step", type=int, default=8, choices=(1, 8, 16), metavar="PIXELS",
+    ap.add_argument("--hscroll-step", type=int, default=8, choices=(1, 2, 4, 8, 16), metavar="PIXELS",
                     help="while the picture moves sideways, round its scroll to this many "
-                         "pixels; the exact scroll comes back when it stops. 8 (default): lines "
-                         "are moved by bytes and only the new column drawn; 16: by bit-plane "
-                         "words, fastest, in big steps (Zelda); 1: exact, but every line is "
-                         "drawn again each frame (slow)")
+                         "pixels; the exact scroll comes back when it stops. 8 (default): the "
+                         "background is kept twice (64 KB), lines are moved by words and only "
+                         "the new column drawn; 4 and 2: smoother, 4 and 8 copies of the "
+                         "background (128 and 256 KB; if they do not fit, the step goes up and "
+                         "the log says so); 16: one copy, fastest, big steps (Zelda); 1: exact, "
+                         "but every line is drawn again each frame (slow)")
     ap.add_argument("--mem-limit", type=int, default=400, metavar="KB",
                     help="if the program needs more than this once loaded, ROM banks the traces "
                          "saw least are kept packed and unpacked when the game maps them "
